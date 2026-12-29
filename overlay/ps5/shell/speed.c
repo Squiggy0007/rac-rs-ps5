@@ -3,6 +3,7 @@
  * Clock: the translated game reads the time at every call it hands to native code. CLOCK_MONOTONIC is answered here from the
  * processor's counter, kept in step with the system's clock (waits with a deadline still use the system's).
  * Measurements: speed.txt gets a self-test at start-up and, every 10 seconds, where the game thread ("ee") spent its time. */
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -468,3 +469,23 @@ void ps5_speed_start(void)
     int r = pthread_create(&s, NULL, sampler, NULL);
     say("sampler: signal %d thread %d", bad, r);
 }
+
+/* The driver, waiting for a frame, looks again only every millisecond once it has waited 1.5 ms (radv_ps5_winsys.c): a
+ * frame done just before the picture changes could be seen too late for it, and showed one picture later. It looks every
+ * tenth of one. */
+void __real_radv_ps5_sleep_us(unsigned microseconds);
+void __wrap_radv_ps5_sleep_us(unsigned microseconds) { __real_radv_ps5_sleep_us(microseconds > 100 ? 100 : microseconds); }
+
+/* The console counts 16 processors; an app's threads run on 13 of them. The game sizes its groups of threads by this. */
+int32_t scePthreadGetaffinity(pthread_t t, uint64_t *mask);
+long __real_sysconf(int name);
+int ps5_processors(void)
+{
+    static volatile int known;
+    uint64_t mask = 0;
+    if (!known) known = scePthreadGetaffinity(pthread_self(), &mask) == 0 && mask ? __builtin_popcountll(mask) : (int)__real_sysconf(_SC_NPROCESSORS_ONLN);
+    return known;
+}
+long __wrap_sysconf(int name) { return name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF ? ps5_processors() : __real_sysconf(name); }
+/* Rust's own count asks this first: no answer, so that it takes sysconf's */
+int __wrap_cpuset_getaffinity(int level, int which, int64_t id, size_t size, void *set) { (void)level; (void)which; (void)id; (void)size; (void)set; errno = ENOSYS; return -1; }

@@ -141,7 +141,6 @@ struct Later {
 struct Job {
 	device: wgpu::Device,
 	queue: wgpu::Queue,
-	index: wgpu::SubmissionIndex,
 	half: Duration,
 	frame: wgpu::SurfaceTexture,
 }
@@ -152,7 +151,15 @@ impl Later {
 		let (tell, done) = std::sync::mpsc::channel();
 		let _ = std::thread::Builder::new().name("fgen pace".into()).spawn(move || {
 			for j in todo {
-				let _ = j.device.poll(wgpu::PollType::Wait { submission_index: Some(j.index), timeout: Some(Duration::from_millis(200)) });
+				// Asked again and again, not waited for: a waiting poll keeps every other thread from handing the GPU work until it returns.
+				let ready = Arc::new(AtomicBool::new(false));
+				let r = ready.clone();
+				j.queue.on_submitted_work_done(move || r.store(true, Ordering::Release));
+				let t = Instant::now();
+				while !ready.load(Ordering::Acquire) && t.elapsed() < Duration::from_millis(200) {
+					let _ = j.device.poll(wgpu::PollType::Poll);
+					std::thread::sleep(Duration::from_micros(400));
+				}
 				std::thread::sleep(j.half);
 				j.queue.present(j.frame);
 				if tell.send(Instant::now()).is_err() {
@@ -389,9 +396,9 @@ impl Core {
 		};
 		let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen show") });
 		self.blit.copy(&self.device, &mut enc, &t.create_view(&Default::default()), &f.texture.create_view(&Default::default()));
-		let index = q.submit([enc.finish()]);
+		q.submit([enc.finish()]);
 		match later {
-			Some(half) => self.later.give(Job { device: self.device.clone(), queue: q.clone(), index, half, frame: f }),
+			Some(half) => self.later.give(Job { device: self.device.clone(), queue: q.clone(), half, frame: f }),
 			None => q.present(f),
 		}
 		true

@@ -703,6 +703,20 @@ index 964ff9b..eb233fe 100644
  }
  
  /// `instance_flags` for a given answer of the Wine test.
+diff --git a/rac-rs/src/formats/coll_ram.rs b/rac-rs/src/formats/coll_ram.rs
+index 353c969..e6d6746 100644
+--- a/rac-rs/src/formats/coll_ram.rs
++++ b/rac-rs/src/formats/coll_ram.rs
+@@ -46,7 +46,8 @@ pub const STEP_M: f32 = 0.02;
+ pub const NEAR_M: f32 = 24.0;
+ pub const FAR_STEP_M: f32 = 0.06;
+ /// Fields between a change and its new tree in RAM (the packs' `Field::delay`).
+-pub const DELAY: u32 = 4;
++/// [PS5] 10, was 4: with ten craters a build takes up to 0.1 s here, and the game thread stood still for the rest of it.
++pub const DELAY: u32 = 10;
+ const ENTRIES: u32 = 0x40;
+ const BUILT: u32 = 0x280;
+ const JOB: u32 = 0x500;
 diff --git a/rac-rs/src/main.rs b/rac-rs/src/main.rs
 index 5a9a14d..d80cf03 100644
 --- a/rac-rs/src/main.rs

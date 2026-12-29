@@ -186,6 +186,11 @@ fn start() -> c_int {
 	set("RAC_GSCAP_GPU", "1"); // the menus and the HUD on the GPU: on the CPU the pause menu ran at 40 fps
 	set("RUST_BACKTRACE", "0");
 	set("RAC_FPS_METER", "log"); // test builds: the frame rate on the screen and in stderr.txt
+	step(&format!("processors for the game: {}", std::thread::available_parallelism().map_or(0, |n| n.get())));
+	// Handing frames to the driver on a thread of their own. RAC-RS does it on NVIDIA only, for a trouble with Windows' windows; here
+	// the main thread stood still for it 6 to 10 ms of a 23 ms frame.
+	set("RAC_PRESENT_THREAD", "1");
+	set("RAC_PRESENT_LOG", "1");
 	// where the time goes, into stderr.txt: the GPU by pass every 300 frames, the CPU every second
 	set("RAC_GPU_PASSES", "300");
 	set("RAC_GPU_LAPS", "0");

@@ -1,5 +1,5 @@
-- FSR: the scene no longer pays for 4x edge smoothing on top of it. It never switched off on the PS5, which made FSR much slower than it should be.
-- Frame Generation: the made and the real pictures are spaced evenly, also below 60 frames a second.
-- Enhanced lighting: no more pale block at the edge of shiny floors while the camera turns.
-- New Game and Load Game: empty saves no longer show as Veldin first.
+- Speed, all games and settings: frames are handed to the graphics driver on a thread of their own. The main thread stood still for it a good part of every frame, with Enhanced lighting most of all.
+- The game uses as many threads as an app has processors on the PS5 (13, not 16).
+- Frame Generation: its even spacing no longer holds the game up.
+- Snow craters: no more short stops once about ten of them lie around.
 - For testing: stderr.txt lists what each part of a frame costs.
