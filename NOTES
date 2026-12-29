@@ -1,5 +1,2 @@
-- Speed, all games and settings: frames are handed to the graphics driver on a thread of their own. The main thread stood still for it a good part of every frame, with Enhanced lighting most of all.
-- The game uses as many threads as an app has processors on the PS5 (13, not 16).
-- Frame Generation: its even spacing no longer holds the game up.
-- Snow craters: no more short stops once about ten of them lie around.
-- For testing: stderr.txt lists what each part of a frame costs.
+- Speed: a frame no longer waits for the HUD, which is drawn behind the frame before it on the graphics chip. Fewer uneven frames, with Enhanced lighting most of all.
+- Frame Generation: showing the pictures is separate from making them. Build 19 slowed itself down to 30 frames a second.

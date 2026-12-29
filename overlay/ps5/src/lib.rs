@@ -191,6 +191,10 @@ fn start() -> c_int {
 	// the main thread stood still for it 6 to 10 ms of a 23 ms frame.
 	set("RAC_PRESENT_THREAD", "1");
 	set("RAC_PRESENT_LOG", "1");
+	// The HUD and menus are drawn on the GPU too, behind the frame before in the same queue: a frame that wanted its own field's HUD
+	// stood still until the GPU was done with that frame. It takes the HUD of one field ago (17 ms), which is ready.
+	set("RAC_RETAIL_OV_DELAY", "1");
+	set("RAC_PERF_LOG", "1");
 	// where the time goes, into stderr.txt: the GPU by pass every 300 frames, the CPU every second
 	set("RAC_GPU_PASSES", "300");
 	set("RAC_GPU_LAPS", "0");
