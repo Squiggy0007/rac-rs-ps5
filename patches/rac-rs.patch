@@ -1,0 +1,740 @@
+diff --git a/oracle/src/hostmark.rs b/oracle/src/hostmark.rs
+index dd702fc..f89d5f9 100644
+--- a/oracle/src/hostmark.rs
++++ b/oracle/src/hostmark.rs
+@@ -94,6 +94,13 @@ fn unpack(a: u64) -> (u8, u64) {
+ pub struct Mark(*const Marks);
+ 
+ impl Marks {
++    /// PS5 port: how deep the marks are, and back to a depth whose marks' frames are gone (`leave.rs`).
++    pub fn depth(&self) -> u32 {
++        self.depth.load(Relaxed)
++    }
++    pub fn reset(&self, d: u32) {
++        self.depth.store(d, Release);
++    }
+     /// Enters a host call of `kind` at guest pc `pc`.
+     #[inline]
+     pub fn enter(&self, kind: Kind, pc: u32) -> Mark {
+diff --git a/oracle/src/lib.rs b/oracle/src/lib.rs
+index a4babb4..85eb953 100644
+--- a/oracle/src/lib.rs
++++ b/oracle/src/lib.rs
+@@ -25,6 +25,7 @@ pub mod hs_fast;
+ pub mod hs_hands;
+ pub mod hs_reloc;
+ pub mod hostmark;
++pub mod leave;
+ pub mod fnprof_rt;
+ pub mod gs;
+ pub mod hle;
+@@ -635,13 +636,23 @@ impl Machine {
+                 }));
+                 c.rec_catch = true;
+                 let r = loop {
+-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+-                        c.run_rec(4096);
+-                        c.quit_asked();
+-                        if let Some(e) = halted(c) {
+-                            return e;
+-                        }
+-                    }));
++                    let mut out = None;
++                    let pc: *mut Cpu = &mut *c;
++                    let left = leave::catch(pc, || {
++                        // Safety: `c` is not used outside while this runs.
++                        let c = unsafe { &mut *pc };
++                        out = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
++                            c.run_rec(4096);
++                            c.quit_asked();
++                            if let Some(e) = halted(c) {
++                                return e;
++                            }
++                        })));
++                    });
++                    if left {
++                        continue;
++                    }
++                    let r = out.unwrap();
+                     match r {
+                         Err(x) if x.is::<RecRebuilt>() => continue,
+                         r => break r,
+diff --git a/oracle/src/rec/mod.rs b/oracle/src/rec/mod.rs
+index 9d534a8..9ec6c4c 100644
+--- a/oracle/src/rec/mod.rs
++++ b/oracle/src/rec/mod.rs
+@@ -20,6 +20,9 @@ pub use ee_core::rec::Fn;
+ /// when all its functions match RAM, because its functions call each other directly.
+ static SETS: std::sync::Mutex<Vec<(Option<u32>, &'static [Fn])>> = std::sync::Mutex::new(Vec::new());
+ 
++/// PS5 port: called with the level byte before every table build, so that a compiler in the game can add that level's sets first.
++pub static BEFORE_BUILD: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
++
+ /// Adds a generated set that is not tied to a level (once per set).
+ pub fn register(set: &'static [Fn]) {
+     register_at(None, set);
+@@ -207,6 +210,9 @@ impl Table {
+     pub fn build(mem: &Mem, level: u32) -> Table {
+         // A rebuild follows every overlay load (FlushCache): the host learns which overlay is in RAM (`ver::on_rebuild`).
+         crate::ver::rebuilt(&mem.ram);
++        if let Some(f) = BEFORE_BUILD.get() {
++            f(level);
++        }
+         let sets = SETS.lock().unwrap().clone();
+         Table::build_sets(mem, level, &sets)
+     }
+@@ -703,7 +709,7 @@ impl Cpu {
+         let changed = n.sets != t.sets;
+         self.rec = Some(Box::new(n));
+         if changed && self.rec_catch {
+-            std::panic::resume_unwind(Box::new(crate::RecRebuilt));
++            crate::leave::leave(self);
+         }
+     }
+ 
+@@ -739,7 +745,7 @@ impl Cpu {
+                     self.vblank_cb = Some(f);
+                 }
+                 if std::mem::take(&mut self.rec_unwind) {
+-                    std::panic::resume_unwind(Box::new(crate::RecRebuilt));
++                    crate::leave::leave(self);
+                 }
+                 true
+             }
+@@ -986,6 +992,20 @@ impl Cpu {
+         self.call_dyn_frame(pc, ra, frame);
+     }
+ 
++    /// PS5 port: `tail` without nesting. Where compiled code goes when the PC left its function: the compiled function to jump to
++    /// (its return is then the leaving function's), 0 to return, 1 to call `tail` (no compiled code there).
++    pub fn tail_jump(&mut self) -> usize {
++        let pc = self.pc;
++        if pc >= 0x8000_0000 || self.unwind_wait() || self.stop.is_some() || self.npc != pc.wrapping_add(4) {
++            return 0;
++        }
++        let i = ((pc & 0x01ff_ffff) >> 2) as usize;
++        match self.rec.as_ref().and_then(|t| t.get_dyn(pc)) {
++            Some(f) if self.stub_bits[i >> 6] >> (i & 63) & 1 == 0 => f as usize,
++            _ => 1,
++        }
++    }
++
+     /// At the head of a vblank-start poll, `lw rt, off(rs)`; `andi rt, rt, 4`; 3 nops; `beq rt, zero, head`; nop: sceGsSyncV
+     /// FUN_00118bd0 +0x40 (`crate::POLL_HEAD`), which spins there while no vsync callback is registered: after the PAL 50/60
+     /// Hz switch on the title menu, in level loads and in levels whose start does not register it again (e.g. Load Game).
+diff --git a/oracle/src/vu.rs b/oracle/src/vu.rs
+index e5a1859..e5b4e05 100644
+--- a/oracle/src/vu.rs
++++ b/oracle/src/vu.rs
+@@ -62,7 +62,7 @@ impl Cpu {
+ 
+     /// True when the pairs t ..= pc + 8 are a pure wait loop: upper NOP, lower NOP or branch (B, IBEQ, ..), no
+     /// other side effect. `pc` holds the branch that jumps back to `t`.
+-    fn vu0_is_spin(&self, t: usize, pc: usize) -> bool {
++    pub fn vu0_is_spin(&self, t: usize, pc: usize) -> bool {
+         let end = pc + 8;
+         if end - t > 64 {
+             return false;
+@@ -241,6 +241,17 @@ impl Cpu {
+         Ok(cyc)
+     }
+ 
++    /// PS5 port (ee-jit): one lower op by itself, no timing: a VF or VI write, a store. `q`: a DIV / SQRT / RSQRT result.
++    pub fn vu0_lower_one(&mut self, op: u32, pc: usize, q: &mut Option<(u64, u32)>) -> Result<(), String> {
++        let mut ready = [[0u64; 4]; 33];
++        self.vu_lower(op, pc, 0, &mut ready, q).map(|_| ())
++    }
++    /// What a lower op waits for: (VF fields read, WAITQ, DIV unit).
++    pub fn vu0_lower_reads(op: u32) -> ([(usize, u32); 2], bool, bool) {
++        let l = lower_info(op);
++        (l.reads, l.waitq, l.div)
++    }
++
+     /// A MAC+status (kind 0) or clip (kind 1) result reaches its register.
+     #[inline(always)]
+     fn vu0_flag_lands(&mut self, k: u8, v: u32, st: u32) {
+diff --git a/oracle/src/vu0aot.rs b/oracle/src/vu0aot.rs
+index ece7716..b75a01f 100644
+--- a/oracle/src/vu0aot.rs
++++ b/oracle/src/vu0aot.rs
+@@ -24,6 +24,9 @@ use std::arch::x86_64::*;
+ 
+ pub type V = __m128i;
+ 
++/// PS5 port: runs the program in micro memory from `pc` (start or resume) as `Cpu::vu0_exec_interp` does, or None.
++pub static VU0_JIT: std::sync::OnceLock<fn(&mut Cpu, usize) -> Option<Result<u64, String>>> = std::sync::OnceLock::new();
++
+ pub const MODE_OFF: u8 = 0;
+ pub const MODE_ON: u8 = 1;
+ pub const MODE_DIFF: u8 = 2;
+@@ -329,6 +332,10 @@ impl Cpu {
+     }
+ 
+     fn vu0_exec_interp_prof(&mut self, pc: usize) -> Result<u64, String> {
++        // PS5 port: a compiler in the game (ee-jit) runs what it can.
++        if let Some(r) = VU0_JIT.get().and_then(|f| f(self, pc)) {
++            return r;
++        }
+         if self.vu0_aot.prof {
+             let t0 = rdtsc();
+             let r = self.vu0_exec_interp(pc);
+diff --git a/rac-rs/src/engine/viewer.rs b/rac-rs/src/engine/viewer.rs
+index bc7331c..4f2983f 100644
+--- a/rac-rs/src/engine/viewer.rs
++++ b/rac-rs/src/engine/viewer.rs
+@@ -57,6 +57,8 @@ pub mod profile; pub(crate) mod passtime; pub(crate) mod levelstats; pub(crate)
+ pub mod pace; pub mod test_clock;
+ pub(crate) mod presenter; pub(crate) mod fgen; pub use fgen::choice as fgen_choice; pub use fgen::follow as fgen_follow; pub(crate) mod qdefer; use presenter::GatedQueue; pub(crate) mod gpu_errors;
+ pub mod fardraw;
++#[cfg(ps5_host)]
++pub use fgen::ps5::ps5_test; // [Test] ps5port/fsr/hosttest
+ 
+ pub(crate) mod projection;
+ pub mod targets; pub mod scene_msaa; // [PC] lane noaa: the scene's sample count (1 with an upscaler and the MSAA row Off)
+diff --git a/rac-rs/src/engine/viewer/fgen/choice.rs b/rac-rs/src/engine/viewer/fgen/choice.rs
+index b0f5eb7..a60053c 100644
+--- a/rac-rs/src/engine/viewer/fgen/choice.rs
++++ b/rac-rs/src/engine/viewer/fgen/choice.rs
+@@ -163,7 +163,7 @@ fn fsr_dlls_there() -> bool {
+ 		dir.is_some_and(|d| FSR_DLLS.iter().any(|pair| pair.iter().all(|n| d.join(n).is_file())))
+ 	}
+ 	#[cfg(not(windows))]
+-	false
++	cfg!(any(target_vendor = "sie", ps5_host)) // PS5: linked in
+ }
+ 
+ /// [S3] Whether Streamline's DLLs and NVIDIA's frame-generation DLL are all next to the exe (Windows only).
+diff --git a/rac-rs/src/engine/viewer/fgen/ffx_fg.rs b/rac-rs/src/engine/viewer/fgen/ffx_fg.rs
+index 38a5b54..b6821c2 100644
+--- a/rac-rs/src/engine/viewer/fgen/ffx_fg.rs
++++ b/rac-rs/src/engine/viewer/fgen/ffx_fg.rs
+@@ -29,7 +29,7 @@ pub(super) fn dll_names(b: Backend) -> (&'static str, &'static str) {
+ 
+ /// The opened loader of this run and the device it was probed on.
+ pub(super) struct Runtime {
+-	_lib: libloading::Library,
++	_lib: ffx::Lib,
+ 	fns: Fns,
+ 	pub(super) backend: Backend,
+ 	dev: DeviceHandles,
+diff --git a/rac-rs/src/engine/viewer/fgen/frame.rs b/rac-rs/src/engine/viewer/fgen/frame.rs
+index 778fa99..23f8bf5 100644
+--- a/rac-rs/src/engine/viewer/fgen/frame.rs
++++ b/rac-rs/src/engine/viewer/fgen/frame.rs
+@@ -40,6 +40,9 @@ pub(super) fn paused_now() -> bool {
+ /// [v0.6 Linux check] No frame generation off Windows (the statics above are Windows-only): never paused.
+ #[cfg(not(windows))]
+ pub(super) fn paused_now() -> bool {
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	return super::ps5::paused_now();
++	#[allow(unreachable_code)]
+ 	false
+ }
+ 
+@@ -49,7 +52,9 @@ impl Gpu {
+ 		super::follow::test_tick(); // [Test] RAC_FG_TEST_STEPS (lane fglive)
+ 		#[cfg(windows)]
+ 		self.fg_encode_win(enc, cuts);
+-		#[cfg(not(windows))]
++		#[cfg(any(target_vendor = "sie", ps5_host))]
++		self.fg_encode_ps5(enc, cuts);
++		#[cfg(not(any(windows, target_vendor = "sie", ps5_host)))]
+ 		let _ = (enc, cuts);
+ 	}
+ 
+diff --git a/rac-rs/src/engine/viewer/fgen/mod.rs b/rac-rs/src/engine/viewer/fgen/mod.rs
+index 02ccf7c..3458035 100644
+--- a/rac-rs/src/engine/viewer/fgen/mod.rs
++++ b/rac-rs/src/engine/viewer/fgen/mod.rs
+@@ -18,11 +18,13 @@
+ pub mod choice;
+ #[cfg(windows)]
+ mod ffx_fg;
+-#[cfg(windows)]
++#[cfg(any(windows, target_vendor = "sie", ps5_host))]
+ mod ffx_fg_abi;
+ mod frame;
+ pub mod follow;
+ pub(crate) mod present;
++#[cfg(any(target_vendor = "sie", ps5_host))]
++pub mod ps5;
+ pub(crate) mod queues;
+ #[cfg(windows)]
+ pub(crate) mod sl;
+diff --git a/rac-rs/src/engine/viewer/fgen/present.rs b/rac-rs/src/engine/viewer/fgen/present.rs
+index 9cb18b0..3c1211f 100644
+--- a/rac-rs/src/engine/viewer/fgen/present.rs
++++ b/rac-rs/src/engine/viewer/fgen/present.rs
+@@ -22,7 +22,7 @@ use std::sync::Arc;
+ use winit::window::Window;
+ 
+ pub(crate) enum Present {
+-	Wgpu(wgpu::Surface<'static>),
++	Wgpu(Arc<wgpu::Surface<'static>>),
+ 	#[cfg(windows)]
+ 	Own(Own),
+ 	/// Only while one present is swapped for the other (`Screen::set_own`): nothing on the window.
+@@ -51,6 +51,8 @@ pub(crate) struct Screen {
+ 	instance: wgpu::Instance,
+ 	window: Arc<Window>,
+ 	pub(crate) kind: Present,
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	ps5: super::ps5::State,
+ 	/// [S2] RAC_FG=fsr: FidelityFX frame generation on our own swapchain; this frame's inputs; the hudless picture.
+ 	#[cfg(windows)]
+ 	fg: Option<Arc<Fg>>,
+@@ -69,6 +71,8 @@ pub(crate) struct Screen {
+ /// The frame's window image.
+ pub(crate) enum FrameImage {
+ 	Surface(wgpu::SurfaceTexture),
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	Ps5(super::ps5::Frame),
+ 	#[cfg(windows)]
+ 	Own(OwnFrame),
+ }
+@@ -127,9 +131,15 @@ fn hwnd_of(window: &Window) -> Option<(isize, isize)> {
+ impl Screen {
+ 	pub(crate) fn new(instance: wgpu::Instance, window: Arc<Window>, surface: wgpu::Surface<'static>) -> Screen {
+ 		#[cfg(windows)]
+-		return Screen { instance, window, kind: Present::Wgpu(surface), fg: None, pending: None, hudless: None, sl: None, sl_cur: None };
++		return Screen { instance, window, kind: Present::Wgpu(surface.into()), fg: None, pending: None, hudless: None, sl: None, sl_cur: None };
+ 		#[cfg(not(windows))]
+-		Screen { instance, window, kind: Present::Wgpu(surface) }
++		Screen {
++			instance,
++			window,
++			kind: Present::Wgpu(surface.into()),
++			#[cfg(any(target_vendor = "sie", ps5_host))]
++			ps5: Default::default(),
++		}
+ 	}
+ 
+ 	/// Gpu::new's screen: wgpu's surface, then our own swapchain when RAC_FG=null or FSR frame generation asks for it (`set_own`).
+@@ -142,6 +152,8 @@ impl Screen {
+ 		#[cfg(not(windows))]
+ 		let driver = info.driver_info.as_str();
+ 		super::choice::card_seen(&info.name, driver);
++		#[cfg(any(target_vendor = "sie", ps5_host))]
++		super::follow::set_running(Some(super::follow::Maker::Fsr)); // PS5: switched on and off in the menu at any time
+ 		if matches!(super::mode(), super::Mode::Null | super::Mode::Fsr | super::Mode::Dlss(_)) {
+ 			screen.set_own(true, Some(adapter), device, queue, config);
+ 		}
+@@ -194,6 +206,9 @@ impl Screen {
+ 	pub(crate) fn fg_wants(&self) -> bool {
+ 		#[cfg(windows)]
+ 		return self.fg().is_some_and(|f| f.usable()) || self.sl().is_some_and(|s| s.usable());
++		#[cfg(any(target_vendor = "sie", ps5_host))]
++		return self.ps5.core().is_some();
++		#[allow(unreachable_code)]
+ 		#[cfg(not(windows))]
+ 		false
+ 	}
+@@ -244,7 +259,11 @@ impl Screen {
+ 	/// The swapchain for `config` (window size, format, present mode, latency). wgpu: setup.rs `configure_surface` as always.
+ 	pub(crate) fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
+ 		match &mut self.kind {
+-			Present::Wgpu(s) => crate::viewer::gpu::configure_surface(s, device, config),
++			Present::Wgpu(s) => {
++				#[cfg(any(target_vendor = "sie", ps5_host))]
++				let config = &self.ps5.configure(device, config);
++				crate::viewer::gpu::configure_surface(s, device, config)
++			}
+ 			#[cfg(windows)]
+ 			Present::Own(o) => {
+ 				let want = (config.width, config.height);
+@@ -274,7 +293,7 @@ impl Screen {
+ 		}
+ 		let _ = device.poll(wgpu::PollType::wait_indefinitely());
+ 		if !on {
+-			self.kind = Present::Wgpu(self.wgpu_surface());
++			self.kind = Present::Wgpu(self.wgpu_surface().into());
+ 			self.configure(device, config);
+ 			eprintln!("fgen: present: wgpu's surface");
+ 			return false;
+@@ -336,7 +355,7 @@ impl Screen {
+ 		if dlss {
+ 			super::choice::refuse_dlss(0);
+ 		}
+-		self.kind = Present::Wgpu(self.wgpu_surface());
++		self.kind = Present::Wgpu(self.wgpu_surface().into());
+ 		self.configure(device, config);
+ 		if fsr {
+ 			super::choice::refuse(super::choice::FSR_VALUE);
+@@ -349,8 +368,21 @@ impl Screen {
+ 		self.instance.create_surface(self.window.clone()).expect("surface")
+ 	}
+ 
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	pub(super) fn ps5(&self) -> &super::ps5::State {
++		&self.ps5
++	}
++
+ 	/// The next window image.
+ 	pub(crate) fn acquire(&mut self) -> Acquired {
++		#[cfg(any(target_vendor = "sie", ps5_host))]
++		if let Present::Wgpu(s) = &self.kind {
++			match self.ps5.acquire(s) {
++				Ok(None) => {}
++				Ok(Some(f)) => return Acquired::Frame(FrameImage::Ps5(f)),
++				Err(()) => return Acquired::Outdated,
++			}
++		}
+ 		match &mut self.kind {
+ 			Present::Wgpu(s) => match s.get_current_texture() {
+ 				wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Acquired::Frame(FrameImage::Surface(f)),
+@@ -444,6 +476,8 @@ impl FrameImage {
+ 	pub(crate) fn texture(&self) -> &wgpu::Texture {
+ 		match self {
+ 			FrameImage::Surface(f) => &f.texture,
++			#[cfg(any(target_vendor = "sie", ps5_host))]
++			FrameImage::Ps5(f) => f.texture(),
+ 			#[cfg(windows)]
+ 			FrameImage::Own(o) => &o.back,
+ 		}
+@@ -464,6 +498,8 @@ impl FrameImage {
+ 	pub(crate) fn shot(&self) -> &wgpu::Texture {
+ 		match self {
+ 			FrameImage::Surface(f) => &f.texture,
++			#[cfg(any(target_vendor = "sie", ps5_host))]
++			FrameImage::Ps5(f) => f.texture(),
+ 			#[cfg(windows)]
+ 			FrameImage::Own(o) => &o.image,
+ 		}
+@@ -505,6 +541,8 @@ impl FrameImage {
+ 	pub(crate) fn present(self, q: &wgpu::Queue) {
+ 		match self {
+ 			FrameImage::Surface(f) => q.present(f),
++			#[cfg(any(target_vendor = "sie", ps5_host))]
++			FrameImage::Ps5(f) => f.present(q),
+ 			#[cfg(windows)]
+ 			FrameImage::Own(o) => {
+ 				let OwnFrame { sync, fg, sl, .. } = o;
+diff --git a/rac-rs/src/engine/viewer/fgen/queues.rs b/rac-rs/src/engine/viewer/fgen/queues.rs
+index 966e845..c982b97 100644
+--- a/rac-rs/src/engine/viewer/fgen/queues.rs
++++ b/rac-rs/src/engine/viewer/fgen/queues.rs
+@@ -72,6 +72,9 @@ pub(crate) fn plan(families: &[Family], main: u32) -> Option<Plan> {
+ /// Whether the device asks for the extra queues (pure): with the FSR mode (RAC_FG=fsr or framegen=fsr), or the RAC_FG_QUEUES=1
+ /// test switch unless RAC_FG=0. Never otherwise: framegen off / RAC_FG unset = exactly today's device.
+ pub(crate) fn wanted(mode: Mode, env_forced: bool) -> bool {
++	if cfg!(any(target_vendor = "sie", ps5_host)) {
++		return false; // PS5: fgen/ps5.rs needs one queue
++	}
+ 	mode == Mode::Fsr || mode != Mode::Off && env_forced
+ }
+ 
+diff --git a/rac-rs/src/engine/viewer/gpu/renderer.rs b/rac-rs/src/engine/viewer/gpu/renderer.rs
+index ce6df30..978cc59 100644
+--- a/rac-rs/src/engine/viewer/gpu/renderer.rs
++++ b/rac-rs/src/engine/viewer/gpu/renderer.rs
+@@ -178,6 +178,9 @@ fn named(instance: &wgpu::Instance, surface: &wgpu::Surface<'static>) -> Option<
+ /// Instance, surface and adapter of the window. A chosen renderer that has no adapter on this PC falls back to wgpu's default set
+ /// (so a stale `renderer=` line never leaves the player without a picture).
+ pub(super) fn open(window: &Arc<Window>) -> (wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter) {
++	#[cfg(target_vendor = "sie")]
++	return open_ps5(window);
++	#[allow(unreachable_code)]
+ 	let choice = chosen();
+ 	crate::rtss_crash::note_backend(choice != Some(true)); // until the adapter is known (a freeze in the instance)
+ 	let try_open = |default_set: bool| {
+@@ -229,6 +232,32 @@ pub(super) fn open(window: &Arc<Window>) -> (wgpu::Instance, wgpu::Surface<'stat
+ 	(instance, surface, adapter)
+ }
+ 
++/// PS5: the one driver, display and GPU, opened step by step with each result in the log (the order RUFFLE5's src/gpu.rs uses).
++#[cfg(target_vendor = "sie")]
++fn open_ps5(window: &Arc<Window>) -> (wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter) {
++	use wgpu::hal::{self, Instance as _};
++	type Vk = hal::vulkan::Api;
++	let (desc, _) = descriptor(Some(false), false);
++	let hd = hal::InstanceDescriptor { name: "wgpu", flags: desc.flags, memory_budget_thresholds: desc.memory_budget_thresholds, backend_options: desc.backend_options.clone(), telemetry: None, display: None };
++	eprintln!("ps5: vulkan instance, flags {:?}", desc.flags);
++	let raw = unsafe { hal::vulkan::Instance::init(&hd) }.unwrap_or_else(|e| panic!("ps5: vulkan instance: {e:?}"));
++	let instance = unsafe { wgpu::Instance::from_hal::<Vk>(raw) };
++	eprintln!("ps5: display surface");
++	let surface = instance.create_surface(window.clone()).unwrap_or_else(|e| panic!("ps5: display surface: {e:?}"));
++	let exposed = unsafe {
++		let i = instance.as_hal::<Vk>().expect("ps5: the instance is Vulkan");
++		let devices = i.shared_instance().raw_instance().enumerate_physical_devices().unwrap_or_else(|e| panic!("ps5: GPUs: {e:?}"));
++		eprintln!("ps5: {} GPU(s)", devices.len());
++		i.expose_adapter(*devices.first().expect("ps5: no GPU")).expect("ps5: the GPU was not accepted")
++	};
++	eprintln!("ps5: {} / {}", exposed.info.name, exposed.info.driver_info);
++	let adapter = unsafe { instance.create_adapter_from_hal::<Vk>(exposed) };
++	let caps = surface.get_capabilities(&adapter);
++	eprintln!("ps5: surface formats {:?}, present modes {:?}, usages {:?}", caps.formats, caps.present_modes, caps.usages);
++	note_running(false);
++	(instance, surface, adapter)
++}
++
+ /// The frames in flight the swapchain asks for: 3 on DirectX 12 (module doc), wgpu's 2 elsewhere.
+ pub(super) fn frame_latency(backend: wgpu::Backend, env: Option<u32>, wgpu_default: u32) -> u32 {
+ 	match env {
+diff --git a/rac-rs/src/engine/viewer/gpu/setup.rs b/rac-rs/src/engine/viewer/gpu/setup.rs
+index 26b8f36..96ed425 100644
+--- a/rac-rs/src/engine/viewer/gpu/setup.rs
++++ b/rac-rs/src/engine/viewer/gpu/setup.rs
+@@ -12,7 +12,7 @@ impl Gpu {
+ 		// BRIDGE-64a: the shadow volumes count in a stencil aspect of the main depth target (Depth32FloatStencil8 where the
+ 		// adapter has it, else the core Depth24PlusStencil8).
+ 		let stencil32 = adapter.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8);
+-		let stencil_feature = if stencil32 { wgpu::Features::DEPTH32FLOAT_STENCIL8 } else { wgpu::Features::empty() } | crate::texpack::gpu_features(&adapter) | (crate::pack::get().capture_features)(&adapter) | crate::viewer::volfog::gpu_features(&adapter) | super::passtime::features(&adapter) | super::flitquad::features(&adapter); // [PC] texture packs: BC formats when the adapter has them; GS capture (shares this device on Vulkan): pipeline cache
++		let stencil_feature = if stencil32 { wgpu::Features::DEPTH32FLOAT_STENCIL8 } else { wgpu::Features::empty() } | crate::texpack::gpu_features(&adapter) | (crate::pack::get().capture_features)(&adapter) | crate::viewer::volfog::gpu_features(&adapter) | super::passtime::features(&adapter) | super::flitquad::features(&adapter) | crate::viewer::upscale::ffx::gpu_features(&adapter); // [PC] texture packs: BC formats when the adapter has them; GS capture (shares this device on Vulkan): pipeline cache
+ 		// [PC] perf (lane D5b, tiegpu.rs): the tie vertex buffer (64 B x ~3M vertices) is bound as one storage buffer, which needs more than
+ 		// the 128 MiB default binding size where the adapter offers it (else the path stays off).
+ 		// [PC] v0.5.2 (#98): the device ladder (device_plan.rs): bindless / the optional features / the storage binding degrade instead of ending the game.
+@@ -329,4 +329,4 @@ pub(super) fn present_mode(supported: &[wgpu::PresentMode], vsync: bool, named:
+ 	};
+ 	named.into_iter().chain([Mailbox, Immediate]).find(|m| supported.contains(m)).unwrap_or(Fifo)
+ }
+-
++
+diff --git a/rac-rs/src/engine/viewer/upscale.rs b/rac-rs/src/engine/viewer/upscale.rs
+index 42ae30e..fd6d63b 100644
+--- a/rac-rs/src/engine/viewer/upscale.rs
++++ b/rac-rs/src/engine/viewer/upscale.rs
+@@ -376,13 +376,13 @@ impl Prep {
+ 	}
+ 
+ 	/// [S2] Frame generation (fgen/frame.rs): the camera's far plane and vertical fov (radians) of this frame.
+-	#[cfg(windows)]
++	#[cfg(any(windows, target_vendor = "sie", ps5_host))]
+ 	pub(in crate::viewer) fn fg_cam(&self) -> (f32, f32) {
+ 		self.cam
+ 	}
+ 
+ 	/// [S2] Frame generation: this frame's camera eye, forward direction and up hint (world units; the up the world matrices use).
+-	#[cfg(windows)]
++	#[cfg(any(windows, target_vendor = "sie", ps5_host))]
+ 	pub(in crate::viewer) fn fg_view(&self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+ 		// `apply` (frame_uniforms) moved this frame's view into `last` before the HUD pass.
+ 		self.view.as_ref().or(self.last.as_ref().map(|l| &l.1)).filter(|_| self.on).map(|v| (v.eye, v.fwd, v.up))
+diff --git a/rac-rs/src/engine/viewer/upscale/ffx.rs b/rac-rs/src/engine/viewer/upscale/ffx.rs
+index cfbf1a9..ecb0582 100644
+--- a/rac-rs/src/engine/viewer/upscale/ffx.rs
++++ b/rac-rs/src/engine/viewer/upscale/ffx.rs
+@@ -36,6 +36,9 @@ pub struct DeviceHandles {
+ 	pub proc_addr: *const c_void,
+ }
+ 
++/// The opened loader (None: PS5, where AMD's code is part of the app).
++pub type Lib = Option<libloading::Library>;
++
+ /// The five entry points of the loader.
+ #[derive(Clone, Copy)]
+ pub struct Fns {
+@@ -48,7 +51,7 @@ pub struct Fns {
+ 
+ /// The opened loader of this run, its device and the upscaler versions it offers (id, name; the loader's order).
+ pub struct Runtime {
+-	_lib: libloading::Library,
++	_lib: Lib,
+ 	pub fns: Fns,
+ 	pub backend: Backend,
+ 	pub dev: DeviceHandles,
+@@ -60,14 +63,20 @@ unsafe impl Send for Runtime {}
+ unsafe impl Sync for Runtime {}
+ 
+ /// Opens `dir`'s loader DLL for `b` and resolves its entry points; Err says what is missing.
+-pub fn load(dir: &Path, b: Backend) -> Result<(libloading::Library, Fns), String> {
++pub fn load(dir: &Path, b: Backend) -> Result<(Lib, Fns), String> {
+ 	let (loader, upscaler) = dll_names(b);
+ 	load_with(dir, loader, upscaler)
+ }
+ 
+ /// Opens `dir`'s `loader` DLL when the effect DLL `effect` is next to it (fgen/ffx_fg.rs: frame generation's) and resolves its
+ /// entry points; Err says what is missing.
+-pub fn load_with(dir: &Path, loader: &str, effect: &str) -> Result<(libloading::Library, Fns), String> {
++pub fn load_with(dir: &Path, loader: &str, effect: &str) -> Result<(Lib, Fns), String> {
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	{
++		let _ = (dir, loader, effect);
++		return Ok((None, linked()));
++	}
++	#[allow(unreachable_code)]
+ 	for f in [loader, effect] {
+ 		if !dir.join(f).is_file() {
+ 			return Err(format!("{f} not found in {}", dir.display()));
+@@ -86,7 +95,28 @@ pub fn load_with(dir: &Path, loader: &str, effect: &str) -> Result<(libloading::
+ 			dispatch: std::mem::transmute::<*const c_void, abi::PfnDispatch>(get(b"ffxDispatch\0")?),
+ 		}
+ 	};
+-	Ok((lib, fns))
++	Ok((Some(lib), fns))
++}
++
++/// PS5: AMD's FSR 3.1 (MIT, built from its source: ps5port/fsr) is linked into the app.
++#[cfg(any(target_vendor = "sie", ps5_host))]
++fn linked() -> Fns {
++	unsafe extern "C" {
++		fn ffxCreateContext(ctx: *mut abi::Context, desc: *mut abi::Header, mem: *const c_void) -> abi::ReturnCode;
++		fn ffxDestroyContext(ctx: *mut abi::Context, mem: *const c_void) -> abi::ReturnCode;
++		fn ffxConfigure(ctx: *mut abi::Context, desc: *const abi::Header) -> abi::ReturnCode;
++		fn ffxQuery(ctx: *mut abi::Context, desc: *mut abi::Header) -> abi::ReturnCode;
++		fn ffxDispatch(ctx: *mut abi::Context, desc: *const abi::Header) -> abi::ReturnCode;
++	}
++	Fns { create: ffxCreateContext, destroy: ffxDestroyContext, configure: ffxConfigure, query: ffxQuery, dispatch: ffxDispatch }
++}
++
++/// 16-bit numbers in shaders: AMD's faster shaders use them.
++const F16: wgpu::Features = wgpu::Features::SHADER_F16.union(wgpu::Features::SHADER_I16);
++
++/// What the window's device should have for the linked FSR (nothing elsewhere: AMD's DLLs see to it themselves).
++pub fn gpu_features(adapter: &wgpu::Adapter) -> wgpu::Features {
++	if cfg!(any(target_vendor = "sie", ps5_host)) && adapter.features().contains(F16) { F16 } else { wgpu::Features::empty() }
+ }
+ 
+ /// The wgpu device's backend and native handles (None: another backend, e.g. Metal or GL).
+@@ -94,6 +124,24 @@ pub fn device_handles(device: &wgpu::Device) -> Option<(Backend, DeviceHandles)>
+ 	#[cfg(not(target_vendor = "apple"))]
+ 	if let Some(d) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+ 		let raw = d.raw_device();
++		#[cfg(any(target_vendor = "sie", ps5_host))]
++		{
++			unsafe extern "C" {
++				fn ps5_fsr_instance(instance: *mut c_void);
++				fn ps5_fsr_f16(on: i32);
++				fn ps5_fsr_log(f: unsafe extern "C" fn(*const std::ffi::c_char));
++			}
++			unsafe extern "C" fn log(t: *const std::ffi::c_char) {
++				// SAFETY: a C text of the caller's.
++				eprintln!("fsr: {}", unsafe { CStr::from_ptr(t) }.to_string_lossy());
++			}
++			unsafe {
++				ps5_fsr_f16(device.features().contains(F16) as i32);
++				ps5_fsr_log(log);
++			}
++			// SAFETY: a VkInstance is a pointer; the driver's functions that take a physical device are looked up through it.
++			unsafe { ps5_fsr_instance(std::mem::transmute_copy::<_, *mut c_void>(&d.shared_instance().raw_instance().handle())) };
++		}
+ 		let proc_addr = d.shared_instance().raw_instance().fp_v1_0().get_device_proc_addr as *const c_void;
+ 		let dev = DeviceHandles {
+ 			device: unsafe { std::mem::transmute_copy::<_, *mut c_void>(&raw.handle()) },
+@@ -201,10 +249,18 @@ pub fn same_device(a: (Backend, &DeviceHandles), b: (Backend, &DeviceHandles)) -
+ 	a.0 == b.0 && a.1.device == b.1.device
+ }
+ 
++/// The folder of the exe (PS5: the app's own).
++pub fn exe_dir() -> Result<std::path::PathBuf, String> {
++	if cfg!(any(target_vendor = "sie", ps5_host)) {
++		return Ok("/app0".into());
++	}
++	let exe = std::env::current_exe().map_err(|e| e.to_string())?;
++	Ok(exe.parent().ok_or("no exe folder")?.to_path_buf())
++}
++
+ fn probe(device: &wgpu::Device) -> Result<Runtime, String> {
+ 	let (backend, dev) = device_handles(device).ok_or("not a Vulkan or D3D12 device")?;
+-	let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+-	let (lib, fns) = load(exe.parent().ok_or("no exe folder")?, backend)?;
++	let (lib, fns) = load(&exe_dir()?, backend)?;
+ 	let versions = versions(&fns, backend, &dev);
+ 	if versions.is_empty() {
+ 		return Err("the loader offers no upscaler for this GPU".into());
+diff --git a/rac-rs/src/engine/viewer/upscale/ffx_abi.rs b/rac-rs/src/engine/viewer/upscale/ffx_abi.rs
+index d83de75..331d3c9 100644
+--- a/rac-rs/src/engine/viewer/upscale/ffx_abi.rs
++++ b/rac-rs/src/engine/viewer/upscale/ffx_abi.rs
+@@ -42,7 +42,7 @@ pub const EFFECT_ID_UPSCALE: u64 = 0x0001_0000;
+ pub const BACKEND_ID_VK: u64 = 0x0100_0000;
+ // ffx_api_dx12.h / ffx_api_vk.h: FFX_API_MAKE_BACKEND_SUB_ID(backend, 0x02 / 0x03)
+ pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
+-pub const CREATE_BACKEND_VK: u64 = BACKEND_ID_VK | 0x03;
++pub const CREATE_BACKEND_VK: u64 = if cfg!(any(target_vendor = "sie", ps5_host)) { 0x03 } else { BACKEND_ID_VK | 0x03 }; // PS5: the linked SDK 1.1.4's number (fgen/ps5.rs)
+ // ffx_upscale.h: FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, n)
+ pub const CREATE_UPSCALE: u64 = EFFECT_ID_UPSCALE;
+ pub const DISPATCH_UPSCALE: u64 = EFFECT_ID_UPSCALE | 0x01;
+diff --git a/rac-rs/src/engine/wine.rs b/rac-rs/src/engine/wine.rs
+index 964ff9b..eb233fe 100644
+--- a/rac-rs/src/engine/wine.rs
++++ b/rac-rs/src/engine/wine.rs
+@@ -83,7 +83,7 @@ fn detect() -> Option<String> {
+ 
+ /// The extra wgpu instance flags this process needs: `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` under Wine, none anywhere else.
+ pub fn instance_flags() -> wgpu::InstanceFlags {
+-	instance_flags_for(under_wine())
++	instance_flags_for(under_wine() || cfg!(target_vendor = "sie"))
+ }
+ 
+ /// `instance_flags` for a given answer of the Wine test.
+diff --git a/rac-rs/src/main.rs b/rac-rs/src/main.rs
+index 5a9a14d..d80cf03 100644
+--- a/rac-rs/src/main.rs
++++ b/rac-rs/src/main.rs
+@@ -234,6 +234,10 @@ pub fn main() -> ExitCode {
+ 		crash_log(&text);
+ 	}));
+ 	let mut args: Vec<String> = std::env::args().skip(1).collect();
++	// PS5: there is no command line; the start-up code (ps5/src/lib.rs) hands the arguments over here.
++	if let Ok(a) = std::env::var("RAC_PS5_ARGS") {
++		args = a.split('\u{1f}').map(String::from).collect();
++	}
+ 	// `rac-rs omni-host-abi`: one line about the mod loader interface, then exit (the launcher asks before it updates the loader). Before anything starts.
+ 	if omni::hostabi::asked(&args) {
+ 		return ExitCode::SUCCESS;
+diff --git a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs b/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
+index 1775875..5ae4929 100644
+--- a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
++++ b/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
+@@ -250,6 +250,9 @@ impl super::Instance {
+             // VK_KHR_wayland_surface
+             extensions.push(khr::wayland_surface::NAME);
+         }
++        if cfg!(target_vendor = "sie") {
++            extensions.push(khr::display::NAME);
++        }
+         if cfg!(target_os = "android") {
+             // VK_KHR_android_surface
+             extensions.push(khr::android_surface::NAME);
+@@ -579,7 +582,10 @@ impl super::Instance {
+             // a new release can happen.
+             #[cfg(target_env = "ohos")]
+             let loaded = ash::Entry::load_from("libvulkan.so");
+-            #[cfg(not(target_env = "ohos"))]
++            // PS5: the driver is linked into the program; there is no loader to open.
++            #[cfg(target_vendor = "sie")]
++            let loaded: Result<ash::Entry, ash::LoadingError> = Ok(super::ps5::entry());
++            #[cfg(not(any(target_env = "ohos", target_vendor = "sie")))]
+             let loaded = ash::Entry::load();
+             loaded
+         }
+@@ -641,6 +647,12 @@ impl super::Instance {
+             profiling::scope!("vkEnumerateInstanceLayerProperties");
+             unsafe { entry.enumerate_instance_layer_properties() }
+         };
++        // PS5: without a Vulkan loader the driver answers "layer not present" where a loader gives an empty list.
++        #[cfg(target_vendor = "sie")]
++        let instance_layers = instance_layers.or_else(|e| match e {
++            vk::Result::ERROR_LAYER_NOT_PRESENT => Ok(Vec::new()),
++            e => Err(e),
++        });
+         let instance_layers = instance_layers.map_err(|e| {
+             log::debug!("enumerate_instance_layer_properties: {e:?}");
+             crate::InstanceError::with_source(
+@@ -931,6 +943,13 @@ impl crate::Instance for super::Instance {
+                 let layer = unsafe { raw_window_metal::Layer::from_ui_view(handle.ui_view) };
+                 self.create_surface_from_layer(layer)
+             }
++            // PS5: one full-screen surface on the console's display (ps5.rs).
++            #[cfg(target_vendor = "sie")]
++            (Rwh::Gbm(_), _) => {
++                let raw = unsafe { super::ps5::surface(&self.shared.entry, &self.shared.raw) }
++                    .map_err(crate::InstanceError::new)?;
++                Ok(self.create_surface_from_vk_surface_khr(raw, None))
++            }
+             (_, _) => Err(crate::InstanceError::new(format!(
+                 "window handle {window_handle:?} is not a Vulkan-compatible handle"
+             ))),
+diff --git a/rac-rs/vendor/wgpu-hal/src/vulkan/mod.rs b/rac-rs/vendor/wgpu-hal/src/vulkan/mod.rs
+index 51e7414..0888605 100644
+--- a/rac-rs/vendor/wgpu-hal/src/vulkan/mod.rs
++++ b/rac-rs/vendor/wgpu-hal/src/vulkan/mod.rs
+@@ -31,6 +31,8 @@ mod descriptor;
+ mod device;
+ mod drm;
+ mod instance;
++#[cfg(target_vendor = "sie")]
++mod ps5;
+ mod sampler;
+ mod semaphore_list;
+ mod swapchain;

@@ -1,0 +1,14 @@
+[package]
+name = "rac-ps5"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rac-rs = { path = "../rac-rs" }
+rac-engine = { path = "../rac-rs/crates/engine" }
+ee-jit = { path = "../jit" }
+log = "0.4"

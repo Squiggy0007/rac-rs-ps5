@@ -1,0 +1,22 @@
+[package]
+name = "ee-jit"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+ee-core = { path = "../oracle/core" }
+ee-oracle = { path = "../oracle" }
+
+[[bin]]
+name = "jitcheck"
+path = "src/bin/jitcheck.rs"
+
+[[bin]]
+name = "jitbuild"
+path = "src/bin/jitbuild.rs"
+
+[[bin]]
+name = "fronts"
+path = "src/bin/fronts.rs"

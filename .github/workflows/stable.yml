@@ -1,0 +1,14 @@
+name: Stable
+# Makes a build the one that launchers on the channel Stable get: after it was played and found good.
+on:
+  workflow_dispatch:
+    inputs:
+      build: {description: "Its number, such as 22", required: true}
+permissions: {contents: write}
+jobs:
+  stable:
+    runs-on: ubuntu-24.04
+    env: {GH_TOKEN: "${{ github.token }}", V: "${{ inputs.build }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - run: .github/publish.sh stable

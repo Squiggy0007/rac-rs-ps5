@@ -1,0 +1,11 @@
+{"games": [
+ {"id": "rac1", "title": "Ratchet & Clank", "year": 2002, "program": "rac1.bin", "discs": [
+  {"serial": "SCUS_971.99", "region": "United States", "print": "ntsc", "size": 4214095872, "plays": true},
+  {"serial": "SCES_509.16", "region": "Europe", "print": "pal"}]},
+ {"id": "rac2", "title": "Ratchet & Clank: Going Commando", "year": 2003, "discs": [
+  {"serial": "SCUS_972.68", "region": "United States", "print": "ntsc"},
+  {"serial": "SCES_516.07", "region": "Europe", "print": "pal"}]},
+ {"id": "rac3", "title": "Ratchet & Clank: Up Your Arsenal", "year": 2004, "discs": [
+  {"serial": "SCUS_973.53", "region": "United States", "print": "ntsc"},
+  {"serial": "SCES_524.56", "region": "Europe", "print": "pal"}]}
+]}

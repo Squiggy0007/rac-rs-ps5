@@ -1,0 +1,113 @@
+name: Build
+on:
+  push: {branches: [main], paths-ignore: ['**.md']}
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency: {group: build, cancel-in-progress: false}
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env: {CCACHE_DISABLE: '1', CCACHE_COMPILERTYPE: auto}
+    steps:
+      - uses: actions/checkout@v5
+      - id: kit
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            work/PS5_Vulkan
+            work/RUFFLE5
+          key: kit-${{ hashFiles('kit.sum') }}
+          lookup-only: true
+      - if: steps.kit.outputs.cache-hit != 'true'
+        run: .github/packages.sh
+      - if: steps.kit.outputs.cache-hit != 'true'
+        run: .github/step.sh ./build.sh kit
+      - if: steps.kit.outputs.cache-hit != 'true'
+        run: rm -rf work/PS5_Vulkan/.deps/work/*-build* work/PS5_Mesa work/PS5_PayloadSDK
+      - if: steps.kit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            work/PS5_Vulkan
+            work/RUFFLE5
+          key: ${{ steps.kit.outputs.cache-primary-key }}
+  game:
+    needs: kit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      # The game's program is made again only when something it is made of has changed: not for the launcher or the version.
+      - id: prog
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            out
+            symbols
+          key: rac1-${{ hashFiles('pins.sh', 'build.sh', 'kit.sum', 'patches/rac-rs.patch', 'overlay/**', 'vendor/**', 'fsr/**') }}
+      - if: steps.prog.outputs.cache-hit != 'true'
+        run: .github/packages.sh
+      - if: steps.prog.outputs.cache-hit != 'true'
+        run: . ./pins.sh; rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src; rustup default "$RUST_VERSION"
+      - if: steps.prog.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            work/PS5_Vulkan
+            work/RUFFLE5
+          key: kit-${{ hashFiles('kit.sum') }}
+          fail-on-cache-miss: true
+      - if: steps.prog.outputs.cache-hit != 'true'
+        run: .github/step.sh ./build.sh sources
+      - if: steps.prog.outputs.cache-hit != 'true'
+        run: .github/step.sh ./build.sh game
+      - if: steps.prog.outputs.cache-hit != 'true'
+        run: mkdir -p out symbols; cp work/rac-rs/ps5/build/rac1.bin work/rac-rs/oracle/stubs.txt out/; cp work/rac-rs/ps5/build/llvm-pie.elf symbols/rac1.elf
+      - if: steps.prog.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            out
+            symbols
+          key: ${{ steps.prog.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v6
+        with: {name: game-rac1, path: out, retention-days: 3}
+      - uses: actions/upload-artifact@v6
+        with: {name: symbols-rac1, path: symbols, retention-days: 30}
+  app:
+    needs: [kit, game]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: .github/packages.sh
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            work/PS5_Vulkan
+            work/RUFFLE5
+          key: kit-${{ hashFiles('kit.sum') }}
+          fail-on-cache-miss: true
+      - run: .github/step.sh ./build.sh sources
+      - uses: actions/download-artifact@v7
+        with: {name: game-rac1, path: out}
+      - run: mkdir -p work/rac-rs/ps5/build; cp out/rac1.bin work/rac-rs/ps5/build/
+      - run: .github/step.sh ./build.sh launcher
+      - run: .github/step.sh ./build.sh app
+      - uses: actions/upload-artifact@v6
+        with: {name: RAC-RS-PS5, path: "work/dist/*"}
+      - run: mkdir -p symbols; cp work/launcher/racrs-launcher.ps5/llvm-pie.elf symbols/launcher.elf
+      - uses: actions/upload-artifact@v6
+        with: {name: symbols-launcher, path: symbols, retention-days: 30}
+  publish:
+    needs: app
+    runs-on: ubuntu-24.04
+    permissions: {contents: write}
+    env: {GH_TOKEN: "${{ github.token }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with: {name: RAC-RS-PS5, path: dist}
+      # The channel Latest: launchers on it read update.json of the release "latest" (launcher/src/update.cpp).
+      - run: . ./pins.sh; V=$(cat VERSION) C=$RACRS_VERSION .github/publish.sh build
