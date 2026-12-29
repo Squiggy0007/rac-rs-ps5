@@ -166,7 +166,7 @@ void __wrap_pthread_set_name_np(pthread_t t, const char *name)
         if (!strcmp(name, "ee")) { g_ee = t; atomic_store(&g_have_ee, 1); }
     }
     pthread_mutex_unlock(&g_lock);
-    say("thread %-18s cpus %04llx priority %d now on %d", name, (unsigned long long)affinity(t), priority(t), sceKernelGetCurrentCpu());
+    if (g_fd != 2) say("thread %-18s cpus %04llx priority %d now on %d", name, (unsigned long long)affinity(t), priority(t), sceKernelGetCurrentCpu());
 }
 
 /* ---- function names: /app0/names.txt, "<distance from main, hex> <name>" by address ---- */
@@ -214,7 +214,29 @@ static int name_of(int64_t at)
 /* ---- the sampler ---- */
 #define CALLS 3
 #define MAX_SAMPLES 16384
-struct sample { int64_t at; int64_t call[CALLS]; uint8_t cpu; uint8_t inside; };
+struct sample { int64_t at; int64_t call[CALLS]; uint8_t cpu; uint8_t inside; };    /* inside: 1 the program, 2 the game's own code */
+
+/* The blocks of code built from the disc (jit/src/mem.rs); a place in them is reported as block << 28 | offset. */
+#define MAX_BLOCKS 256
+static struct { uint64_t at, len; } g_blocks[MAX_BLOCKS];
+static atomic_int g_nblocks;
+void ps5_code_block(const void *at, size_t len)
+{
+    pthread_mutex_lock(&g_lock);
+    int n = atomic_load(&g_nblocks);
+    if (n < MAX_BLOCKS) {
+        g_blocks[n].at = (uint64_t)(uintptr_t)at;
+        g_blocks[n].len = len;
+        atomic_store_explicit(&g_nblocks, n + 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+static int64_t in_blocks(uint64_t pc)
+{
+    int n = atomic_load_explicit(&g_nblocks, memory_order_acquire);
+    for (int i = 0; i < n; i++) if (pc - g_blocks[i].at < g_blocks[i].len) return (int64_t)i << 28 | (int64_t)(pc - g_blocks[i].at);
+    return -1;
+}
 static struct sample g_samples[MAX_SAMPLES];
 static atomic_int g_nsamples;
 static atomic_ullong g_ee_cpu, g_ee_wall;
@@ -232,6 +254,10 @@ static void on_sample(int sig, siginfo_t *si, void *ctx)
         s->at = (int64_t)m->mc_rip - at;
         s->cpu = (uint8_t)sceKernelGetCurrentCpu();
         s->inside = (uint8_t)in_code(s->at);
+        if (!s->inside) {
+            const int64_t b = in_blocks((uint64_t)m->mc_rip);
+            if (b >= 0) { s->at = b; s->inside = 2; }
+        }
         memset(s->call, 0, sizeof s->call);
         if (!s->inside) {
             const int64_t *sp = (const int64_t *)(uintptr_t)(m->mc_rsp & ~7ull);
@@ -271,16 +297,16 @@ static void top(const char *title, int n, int total, int show, int named)
 
 static void report(int window, const char *mode, uint64_t cpu, uint64_t wall)
 {
-    int n = atomic_load_explicit(&g_nsamples, memory_order_acquire), out = 0, cpus = 0, k = 0;
+    int n = atomic_load_explicit(&g_nsamples, memory_order_acquire), out = 0, game = 0, cpus = 0, k = 0;
     int per[64] = {0};
     if (!n) { say("== %d: no samples", window); return; }
-    for (int i = 0; i < n; i++) { out += !g_samples[i].inside; per[g_samples[i].cpu & 63]++; }
+    for (int i = 0; i < n; i++) { out += !g_samples[i].inside; game += g_samples[i].inside == 2; per[g_samples[i].cpu & 63]++; }
     char line[200];
     int u = 0;
     for (int i = 0; i < 64; i++) if (per[i]) { cpus++; if (u < 170) u += snprintf(line + u, sizeof line - (size_t)u, " %d:%d%%", i, 100 * per[i] / n); }
-    say("== %d (%s): %d samples, ee busy %.0f%% of the time, %.0f%% of samples in system code, on %d cpus:%s", window, mode, n,
-        wall ? 100.0 * (double)cpu / (double)wall : 0.0, 100.0 * out / n, cpus, line);
-    for (int i = 0; i < n; i++) if (g_samples[i].inside) g_keys[k++] = g_nnames ? name_of(g_samples[i].at) : g_samples[i].at;
+    say("== %d (%s): %d samples, ee busy %.0f%% of the time, %.0f%% of samples in the game's own code, %.0f%% in system code, on %d cpus:%s", window, mode, n,
+        wall ? 100.0 * (double)cpu / (double)wall : 0.0, 100.0 * game / n, 100.0 * out / n, cpus, line);
+    for (int i = 0; i < n; i++) if (g_samples[i].inside == 1) g_keys[k++] = g_nnames ? name_of(g_samples[i].at) : g_samples[i].at;
     top("in the program:", k, n, 45, g_nnames > 0);
     k = 0;
     for (int i = 0; i < n; i++) if (!g_samples[i].inside) g_keys[k++] = g_samples[i].at;
@@ -292,8 +318,11 @@ static void report(int window, const char *mode, uint64_t cpu, uint64_t wall)
         top(line, k, n, 12, g_nnames > 0);
     }
     k = 0;
-    for (int i = 0; i < n; i++) if (g_samples[i].inside) g_keys[k++] = g_samples[i].at & ~63ll;
-    top("hottest places:", k, n, 12, 0);
+    for (int i = 0; i < n; i++) if (g_samples[i].inside == 1) g_keys[k++] = g_samples[i].at & ~63ll;
+    top("hottest places:", k, n, 8, 0);
+    k = 0;
+    for (int i = 0; i < n; i++) if (g_samples[i].inside == 2) g_keys[k++] = g_samples[i].at & ~255ll;
+    top("the game's own code (block, place):", k, n, 40, 0);
 }
 
 /* Test: does the game thread get faster on a core of its own? */
@@ -332,7 +361,7 @@ static void *sampler(void *arg)
             double off = fabs(clock_steer());
             if (off > worst) worst = off;
         }
-        if (window >= 40) { nanosleep(&idle, NULL); continue; }
+        if (window >= 24) { nanosleep(&idle, NULL); continue; }
         if (now - t0 > 10000000000ull) {
             const uint64_t c1 = atomic_load(&g_ee_cpu), w1 = atomic_load(&g_ee_wall);
             if (atomic_load(&g_have_ee)) {
@@ -432,8 +461,10 @@ static void sleep_test(void)
 void ps5_speed_start(void)
 {
     /* the measurements only when asked for: an empty file speed-test.txt in the data folder */
-    const int measure = access(DATA_DIR "/speed-test.txt", F_OK) == 0;
-    if (measure) g_fd = open(DATA_DIR "/speed.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    const int tests = access(DATA_DIR "/speed-test.txt", F_OK) == 0;
+    const int measure = 1;              /* test builds: where the game thread's time goes, into stderr.txt */
+    g_fd = 2;
+    if (tests) g_fd = open(DATA_DIR "/speed.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     uint64_t t0, n0, t1, n1;
     const struct timespec w = {0, 100000000L};
     pair(&t0, &n0);
@@ -449,6 +480,7 @@ void ps5_speed_start(void)
     pthread_t s;
     if (!measure) { pthread_create(&s, NULL, steer_only, NULL); return; }
     pthread_key_create(&g_key, thread_gone);
+    if (tests) {
     say("reading the time: system %.0f ns, ours %.0f ns; thread data %.1f ns; lock %.1f ns", each(0), each(1), each(2), each(3));
     double one = spin_ns(), four[4];
     pthread_t th[4];
@@ -459,6 +491,7 @@ void ps5_speed_start(void)
     say("processor: %.2f GHz; four threads at once took %.2f times as long as one", 67108864.0 / one, (double)(__rdtsc() - a) * g_rate / one);
     memory_test();
     sleep_test();
+    }
     say("main thread cpus %04llx priority %d", (unsigned long long)affinity(pthread_self()), priority(pthread_self()));
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);

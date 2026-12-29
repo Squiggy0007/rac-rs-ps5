@@ -10,6 +10,8 @@ unsafe extern "C" {
     #[cfg(target_vendor = "sie")]
     fn sceKernelMprotect(a: *const c_void, n: usize, prot: c_int) -> c_int;
     fn __register_frame(p: *const c_void);
+    #[cfg(target_vendor = "sie")]
+    fn ps5_code_block(at: *const c_void, n: usize);
 }
 
 const PAGE: usize = 0x4000;
@@ -57,6 +59,8 @@ impl Code {
             return Err(e);
         }
         unwind_note(at, len);
+        #[cfg(target_vendor = "sie")]
+        unsafe { ps5_code_block(at as _, len) };
         Ok(Code { at, len })
     }
 

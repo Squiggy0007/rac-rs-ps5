@@ -506,6 +506,33 @@ index e2ddc90..cd72352 100644
  }
  
  // What the camera saw last frame straight along direction r (the scene "at infinity" that way: a far wall, the sky through a
+diff --git a/rac-rs/src/engine/viewer/pace.rs b/rac-rs/src/engine/viewer/pace.rs
+index 65b0bae..debcdba 100644
+--- a/rac-rs/src/engine/viewer/pace.rs
++++ b/rac-rs/src/engine/viewer/pace.rs
+@@ -92,6 +92,7 @@ impl Pace {
+ 			self.made_for = made_for;
+ 			self.checked = Some(now);
+ 			let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60000);
++			REFRESH.store(mhz.max(1000), std::sync::atomic::Ordering::Relaxed);
+ 			let hz = (mhz + 500) / 1000;
+ 			(crate::pack::get().note_refresh)(hz);
+ 			self.period = period_for(real_cap(limit_hz(self.env, made_for.0, hz), made_for.3), mhz, fifo, lockstep);
+@@ -113,6 +114,14 @@ impl Pace {
+ 	}
+ }
+ 
++/// The display's refreshes per 1000 seconds, as looked up last.
++static REFRESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60000);
++
++/// The time between two refreshes of the display, ms.
++pub(crate) fn refresh_ms() -> f32 {
++	1e6 / REFRESH.load(std::sync::atomic::Ordering::Relaxed) as f32
++}
++
+ #[cfg(test)]
+ mod tests {
+ 	use super::*;
 diff --git a/rac-rs/src/engine/viewer/scene_msaa.rs b/rac-rs/src/engine/viewer/scene_msaa.rs
 index dbe9f9b..4b601cc 100644
 --- a/rac-rs/src/engine/viewer/scene_msaa.rs

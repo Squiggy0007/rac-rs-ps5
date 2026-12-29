@@ -1,2 +1,2 @@
-- Speed: a frame no longer waits for the HUD, which is drawn behind the frame before it on the graphics chip. Fewer uneven frames, with Enhanced lighting most of all.
-- Frame Generation: showing the pictures is separate from making them. Build 19 slowed itself down to 30 frames a second.
+- Frame Generation: fixed the fault that made build 20 slower and slower until about 19 real frames a second were left. Nothing waits on its own timing any more.
+- Test build: stderr.txt now also says where the game's own thread spends its time. That thread is why Novalis runs a little slow.

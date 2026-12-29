@@ -112,7 +112,8 @@ pub(super) struct Core {
 	/// `gen_tex` was written by a pass of wgpu's: it does not know of AMD's writes and blanks a picture it thinks unwritten.
 	written: [bool; SLOTS],
 	next_id: u64,
-	ready: Option<Ready>,
+	/// Of the frame in each slot.
+	ready: [Option<Ready>; SLOTS],
 	/// The last frame shown had its inputs: the history fits the next one.
 	history: bool,
 	clock: Option<Instant>,
@@ -122,21 +123,26 @@ pub(super) struct Core {
 	/// (since, rendered, shown) for the log.
 	count: (Option<Instant>, u32, u32),
 	pacer: Pacer,
-	/// The slot the frame in the making draws into.
+	/// The slot the frame in the making draws into (the render thread's).
 	slot: usize,
+	/// Frames handed out whose in-between picture is not made yet.
+	making: Arc<Open>,
+	/// The smoothed time between frames, ms.
+	every: f32,
+	last: Option<Instant>,
 }
 
 /// Frames in the making, waiting and on their way to the screen: each has pictures of its own.
 const SLOTS: usize = 3;
 
-/// Shows the pictures on a thread of its own, evenly: a frame's in-between picture, then the frame half a frame's time later. Both are
-/// done on the GPU at nearly the same moment; shown one right after the other, the in-between one stood for one refresh and the frame
-/// for all the rest. The time between frames is taken from when the GPU finishes them, never from when they are shown: a spacing that
-/// slowed the frames down would else make itself longer and longer (build 19 settled at 30 frames a second).
+/// Shows the pictures on a thread of its own: a frame's in-between picture, then the frame, handed to the display one right after the other
+/// as soon as the GPU has the frame's work. The display shows each for at least one refresh, which is what spaces them; nothing here
+/// sleeps. (Build 20 spaced them by hand from the time between frames as this thread saw it, which its own sleeps made longer: every
+/// frame took longer than the last until 19 a second were left.)
 struct Pacer {
 	jobs: std::sync::mpsc::Sender<Job>,
 	/// Frames handed over and not shown yet.
-	open: Arc<(Mutex<usize>, std::sync::Condvar)>,
+	open: Arc<Open>,
 	stale: Arc<AtomicBool>,
 	shown: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -144,62 +150,72 @@ struct Pacer {
 struct Job {
 	surf: Arc<wgpu::Surface<'static>>,
 	queue: wgpu::Queue,
-	/// The GPU is done with the pictures.
-	ready: Arc<AtomicBool>,
-	between: Option<wgpu::Texture>,
+	/// The in-between picture and for how many refreshes.
+	between: Option<(wgpu::Texture, u32)>,
 	frame: wgpu::Texture,
+	given: Instant,
+}
+
+/// A number of frames under way.
+#[derive(Default)]
+struct Open(Mutex<usize>, std::sync::Condvar);
+
+impl Open {
+	fn add(&self) {
+		*self.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+	}
+	fn done(&self) {
+		*self.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+		self.1.notify_all();
+	}
+	/// Waits until at most `most` are left.
+	fn wait(&self, most: usize) {
+		let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+		let _ = self.1.wait_timeout_while(g, Duration::from_millis(500), |n| *n > most);
+	}
 }
 
 impl Pacer {
 	fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pacer {
 		let (jobs, todo) = std::sync::mpsc::channel::<Job>();
-		let (open, stale, shown) = (Arc::new((Mutex::new(0usize), std::sync::Condvar::new())), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+		let (open, stale, shown) = (Arc::new(Open::default()), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(0)));
 		let (device, o, s, n) = (device.clone(), open.clone(), stale.clone(), shown.clone());
-		let r = std::thread::Builder::new().name("fgen pace".into()).spawn(move || {
+		let r = std::thread::Builder::new().name("fgen show".into()).spawn(move || {
 			let blit = wgpu::util::TextureBlitter::new(&device, format);
-			let show = |j: &Job, t: &wgpu::Texture| {
-				use wgpu::CurrentSurfaceTexture as C;
-				let f = match j.surf.get_current_texture() {
-					C::Success(f) | C::Suboptimal(f) => f,
-					C::Outdated | C::Lost => return s.store(true, Ordering::Release),
-					_ => return,
-				};
-				let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen show") });
-				blit.copy(&device, &mut enc, &t.create_view(&Default::default()), &f.texture.create_view(&Default::default()));
-				j.queue.submit([enc.finish()]);
-				j.queue.present(f);
-				n.fetch_add(1, Ordering::Relaxed);
-			};
-			let until = |t: Instant| std::thread::sleep(t.saturating_duration_since(Instant::now()));
-			let (mut last, mut done, mut step) = (None::<Instant>, None::<Instant>, None::<Duration>);
+			// (frames, waiting for a free picture, handing over, whole job) for the log
+			let mut t = (0u32, 0.0f32, 0.0f32, 0.0f32);
+			let ms = |a: Instant| a.elapsed().as_secs_f32() * 1000.0;
 			for j in todo {
-				// Asked again and again, not waited for: a waiting poll keeps every other thread from handing the GPU work until it returns.
-				let t0 = Instant::now();
-				while !j.ready.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(300) {
-					let _ = device.poll(wgpu::PollType::Poll);
-					std::thread::sleep(Duration::from_micros(300));
-				}
-				let now = Instant::now();
-				if let Some(d) = done.replace(now).map(|t| now - t) {
-					step = Some(step.filter(|s| d < *s * 3).map_or(d, |s| (s * 7 + d) / 8));
-				}
-				match (&j.between, step) {
-					(Some(b), Some(step)) => {
-						// A little under half, so that the pictures keep up with the frames instead of falling behind them.
-						let half = step.min(Duration::from_millis(70)) * 47 / 100;
-						if let Some(l) = last {
-							until((l + half).min(now + half));
-						}
-						show(&j, b);
-						let at = Instant::now();
-						until(at + half);
-						show(&j, &j.frame);
+				let mut show = |tex: &wgpu::Texture| {
+					use wgpu::CurrentSurfaceTexture as C;
+					let t0 = Instant::now();
+					let f = match j.surf.get_current_texture() {
+						C::Success(f) | C::Suboptimal(f) => f,
+						C::Outdated | C::Lost => return s.store(true, Ordering::Release),
+						_ => return,
+					};
+					t.1 += ms(t0);
+					let t0 = Instant::now();
+					let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen show") });
+					blit.copy(&device, &mut enc, &tex.create_view(&Default::default()), &f.texture.create_view(&Default::default()));
+					j.queue.submit([enc.finish()]);
+					j.queue.present(f);
+					t.2 += ms(t0);
+					n.fetch_add(1, Ordering::Relaxed);
+				};
+				if let Some((b, times)) = &j.between {
+					for _ in 0..*times {
+						show(b);
 					}
-					_ => show(&j, &j.frame),
 				}
-				last = Some(Instant::now());
-				*o.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-				o.1.notify_all();
+				show(&j.frame);
+				o.done();
+				t.3 += ms(j.given);
+				t.0 += 1;
+				if t.0 == 200 {
+					eprintln!("fgen: showing a frame: {:.2} ms for free pictures, {:.2} ms handing over, {:.2} ms in all", t.1 / 200.0, t.2 / 200.0, t.3 / 200.0);
+					t = (0, 0.0, 0.0, 0.0);
+				}
 			}
 		});
 		if let Err(e) = r {
@@ -209,16 +225,10 @@ impl Pacer {
 	}
 
 	fn give(&self, j: Job) {
-		*self.open.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+		self.open.add();
 		if self.jobs.send(j).is_err() {
-			*self.open.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+			self.open.done();
 		}
-	}
-
-	/// Waits until at most `most` frames are still to be shown.
-	fn wait(&self, most: usize) {
-		let g = self.open.0.lock().unwrap_or_else(|e| e.into_inner());
-		let _ = self.open.1.wait_timeout_while(g, Duration::from_millis(1000), |n| *n > most);
 	}
 }
 
@@ -279,7 +289,7 @@ impl Core {
 			gen_tex: std::array::from_fn(|_| tex("fgen in-between", GEN_FORMAT, U::STORAGE_BINDING | U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC)),
 			written: [false; SLOTS],
 			next_id: 1,
-			ready: None,
+			ready: [None; SLOTS],
 			history: false,
 			clock: None,
 			errors: 0,
@@ -287,6 +297,9 @@ impl Core {
 			count: (None, 0, 0),
 			pacer: Pacer::new(device, format),
 			slot: 0,
+			making: Arc::default(),
+			every: 0.0,
+			last: None,
 		})
 	}
 
@@ -324,19 +337,18 @@ impl Core {
 			unsafe { (s.fns.dispatch)(&mut s.ctx, &d.header) }
 		})?;
 		self.next_id += 1;
-		self.ready = Some(Ready { id, reset: p.reset || !self.history, hudless });
+		self.ready[self.slot] = Some(Ready { id, reset: p.reset || !self.history, hudless });
 		Some(raw)
 	}
 
 	/// Makes the in-between picture of the frame in `back` and the one before it. False: not this time.
-	pub(super) fn generate(&mut self, q: &wgpu::Queue) -> bool {
-		let Some(r) = self.ready.take() else {
+	pub(super) fn generate(&mut self, q: &wgpu::Queue, n: usize) -> bool {
+		let Some(r) = self.ready[n].take() else {
 			self.history = false;
 			return false;
 		};
 		let (sampled, written) = (wgpu::TextureUses::RESOURCE, wgpu::TextureUses::STORAGE_READ_WRITE);
 		let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen inputs") });
-		let n = self.slot;
 		if !std::mem::replace(&mut self.written[n], true) {
 			let view = self.gen_tex[n].create_view(&Default::default());
 			let att = wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } };
@@ -413,14 +425,15 @@ impl Core {
 	}
 
 	/// The frame's end, after its submit: the in-between picture is made, and both go to the thread that shows them.
-	fn present(&mut self, surf: &Arc<wgpu::Surface<'static>>, q: &wgpu::Queue) {
-		let between = self.generate(q).then(|| self.gen_tex[self.slot].clone());
-		let ready = Arc::new(AtomicBool::new(false));
-		let r = ready.clone();
-		q.on_submitted_work_done(move || r.store(true, Ordering::Release));
-		self.pacer.give(Job { surf: surf.clone(), queue: q.clone(), ready, between, frame: self.back[self.slot].clone() });
-		self.slot = (self.slot + 1) % SLOTS;
+	fn present(&mut self, surf: &Arc<wgpu::Surface<'static>>, q: &wgpu::Queue, n: usize) {
+		let between = self.generate(q, n);
 		let now = Instant::now();
+		if let Some(d) = self.last.replace(now).map(|t| (now - t).as_secs_f32() * 1000.0).filter(|d| *d < 200.0) {
+			self.every += (d - self.every) * if self.every == 0.0 { 1.0 } else { 0.1 };
+		}
+		// At four refreshes a frame or more the in-between picture gets two of them.
+		let times = if self.every > 4.2 * crate::viewer::pace::refresh_ms() { 2 } else { 1 };
+		self.pacer.give(Job { surf: surf.clone(), queue: q.clone(), between: between.then(|| (self.gen_tex[n].clone(), times)), frame: self.back[n].clone(), given: now });
 		let since = *self.count.0.get_or_insert(now);
 		self.count.1 += 1;
 		let s = (now - since).as_secs_f32();
@@ -433,7 +446,7 @@ impl Core {
 
 impl Drop for Core {
 	fn drop(&mut self) {
-		self.pacer.wait(0);
+		self.pacer.open.wait(0);
 		let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 		// SAFETY: the GPU is done with it.
 		unsafe { (self.fns.destroy)(&mut self.ctx, std::ptr::null()) };
@@ -445,6 +458,14 @@ pub(crate) struct Frame {
 	back: wgpu::Texture,
 	surf: Arc<wgpu::Surface<'static>>,
 	core: Arc<Mutex<Core>>,
+	slot: usize,
+	making: Arc<Open>,
+}
+
+impl Drop for Frame {
+	fn drop(&mut self) {
+		self.making.done();
+	}
 }
 
 impl Frame {
@@ -453,7 +474,7 @@ impl Frame {
 	}
 
 	pub(super) fn present(self, q: &wgpu::Queue) {
-		lock(&self.core).present(&self.surf, q);
+		lock(&self.core).present(&self.surf, q, self.slot);
 	}
 }
 
@@ -515,7 +536,7 @@ impl State {
 		self.deep = self.core.is_some();
 		if let Some(c) = &self.core {
 			let mut c = lock(c);
-			c.pacer.wait(0);
+			c.pacer.open.wait(0);
 			c.pacer.stale.store(false, Ordering::Release);
 			c.stale = false;
 			config.desired_maximum_frame_latency = LATENCY;
@@ -538,13 +559,22 @@ impl State {
 		if c.stale || self.failed {
 			return Err(());
 		}
+		let open = c.pacer.open.clone();
+		drop(c); // the thread that ends the last frame needs it
 		// at most one frame waits to be shown: more would only show the player's moves later
-		c.pacer.wait(1);
+		{
+			let _t = crate::viewer::profile::span("fg_wait");
+			open.wait(1);
+		}
+		let mut c = lock(core);
 		if c.pacer.stale.load(Ordering::Acquire) {
 			return Err(());
 		}
-		c.ready = None; // a dropped frame's inputs
-		Ok(Some(Frame { back: c.back[c.slot].clone(), surf: surf.clone(), core: core.clone() }))
+		c.slot = (c.slot + 1) % SLOTS;
+		let slot = c.slot;
+		c.ready[slot] = None; // a dropped frame's inputs
+		c.making.add();
+		Ok(Some(Frame { back: c.back[slot].clone(), surf: surf.clone(), core: core.clone(), slot, making: c.making.clone() }))
 	}
 }
 
@@ -560,6 +590,9 @@ impl Gpu {
 		let (Some((motion, depth, jitter, reset)), Some((eye, fwd, up))) = (self.upscale.outputs(), self.upscale.fg_view()) else { return };
 		let (motion, depth) = (motion.texture().clone(), depth.texture().clone());
 		let render = (self.config.width, self.config.height);
+		// The last frame's in-between picture first: AMD's code keeps track of its pictures in the order of these calls.
+		let making = lock(&core).making.clone();
+		making.wait(1);
 		let mut c = lock(&core);
 		if boxed || render.0 > c.size.0 || render.1 > c.size.1 {
 			return;
