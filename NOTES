@@ -1,4 +1,2 @@
-- The app opens with a launcher: play, remove or install a game, and see which disc images it found.
-- Updates come from inside the app (Settings, Updates). This is the last build that has to be copied to the PS5 by hand.
-- Leaving the game goes back to the launcher.
-- The frame rate on the screen can be turned off in Settings.
+- The disc image is found again: build 16 did not recognise a real disc.
+- Settings, Disc images: choose any folder on the PS5 or a USB drive for the app to look in.

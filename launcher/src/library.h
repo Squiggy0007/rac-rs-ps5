@@ -66,6 +66,7 @@ private:
     std::vector<Game> m_games;
 };
 
+bool is_iso(const std::string& name);
 std::string size_text(std::uint64_t bytes);
 std::string elapsed_text(double seconds);
 

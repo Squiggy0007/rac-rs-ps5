@@ -226,7 +226,7 @@ void App::more() {
             if (own) how.push_back({"Remove, and delete the disc image", [this] { remove_game(true); }, false, true});
             how.push_back({"Cancel", [] {}, true});
             ask("Remove " + short_title(now.game->title) + "?", std::string("The game can be installed again any time, and your saves stay.") +
-                (own ? " Its disc image takes " + size_text(now.image->size) + "; it can stay for the next time, or go too." : now.image ? " Its disc image is in OpenRAC's folder and stays there." : ""), std::move(how));
+                (own ? " Its disc image takes " + size_text(now.image->size) + "; it can stay for the next time, or go too." : now.image ? " Its disc image stays where it is." : ""), std::move(how));
         }, false, true});
     }
     b.push_back({"Look for disc images", [this] { look(); toast("Looking for disc images."); }});
@@ -381,6 +381,7 @@ void App::key(Key k) {
         case Key::Back:
             if (m_dialog) m_dialog.reset();
             else if (m_page == Page::Licences) go(Page::Settings);
+            else if (m_page == Page::Folders) up();
             else if (m_page == Page::Settings) go(Page::Games);
             else if (m_zone == 1) m_zone = 0;
             break;
@@ -564,7 +565,7 @@ void App::hints() {
     if (list) hint(kCross, Colour::hex(0x9db7ff), "Open");
     else if (i && i->ok) hint(kCross, Colour::hex(0x9db7ff), i->turn ? "Next" : "Select");
     if (i && i->square) hint(kSquare, Colour::hex(0xf3a6d8), "On or off");
-    if (m_dialog || !list) hint(kCircle, Colour::hex(0xff9a8f), m_dialog ? "Close" : "Back");
+    if (m_dialog || !list) hint(kCircle, Colour::hex(0xff9a8f), m_dialog ? "Close" : m_page == Page::Folders && !m_folder.empty() ? "Up" : "Back");
     if (!m_dialog && m_page == Page::Games) hint(kLines, kText, "More");
     // A job goes on whatever page is open.
     const JobView j = m_jobs.view();
@@ -749,7 +750,7 @@ void App::games_page() {
     else if (s.kind == GameState::Kind::Play)
         words(kDisc, "Runs from your disc image", s.image->path + ". The PS5 builds the game's code from it as the game starts, so nothing has to be prepared.");
     else
-        words(kFolder, "Your disc", "Copy the image (.iso) of your own disc to " + m_library.paths().images() + " on the PS5. A disc image that OpenRAC already has in its folder is found too. This game plays from the United States disc (SCUS-97199).");
+        words(kFolder, "Your disc", "Copy the image (.iso) of your own disc to " + m_library.paths().images() + " on the PS5. A disc image that OpenRAC already has is found too, and Settings has a button to choose any other folder. This game plays from the United States disc (SCUS-97199).");
     end_scroll(y + 12);
 }
 
@@ -826,7 +827,8 @@ void App::settings_page() {
         c.icon(kFolder, x + 30, y + 24, 34, kAmber);
         c.text(Font::SemiBold, 27, x + 80, y + 41, "Disc images", kText);
         c.text(Font::Regular, 23, x + 30, y + 90, "Copy the images (.iso) of your own discs to this folder on the PS5. Those in OpenRAC's folder are used from there.", kBody);
-        c.text(Font::Medium, 24, x + 30, y + 130, m_library.paths().images(), kGold);
+        const std::string chosen = m_library.value("folder");
+        c.text(Font::Medium, 24, x + 30, y + 130, m_library.paths().images() + (chosen.empty() ? "" : "   and   " + chosen), kGold, Align::Left, w - 60);
         float ly = y + 172;
         if (m_found.empty()) c.text(Font::Regular, 23, x + 30, ly + 22, m_looked_once ? "No images there yet." : "Looking\xe2\x80\xa6", kDim);
         for (const Image& i : m_found) {
@@ -835,11 +837,14 @@ void App::settings_page() {
             if (!said.empty()) said[0] = char(std::toupper(static_cast<unsigned char>(said[0])));
             c.rect(x + 30, ly - 4, w - 60, 1, kLine);
             c.text(Font::Medium, 22, x + 30, ly + 24, i.name, kText, Align::Left, 480);
-            c.text(Font::Regular, 21, x + 530, ly + 24, size_text(i.size) + (i.own ? "" : ", OpenRAC's"), kSoft);
+            c.text(Font::Regular, 21, x + 530, ly + 24, size_text(i.size), kSoft);
             c.text(Font::Medium, 21, x + w - 30, ly + 24, said, i.good() ? kOk : i.why.empty() ? kSoft : kErr, Align::Right, 600);
             ly += line;
         }
-        button("look", x + 30, y + h - 82, "Look again", kRefresh, [this] { look(); }, m_looking ? 4 : 0, 58);
+        float bx = x + 30;
+        bx += button("look", bx, y + h - 82, "Look again", kRefresh, [this] { look(); }, m_looking ? 4 : 0, 58) + 16;
+        bx += button("folder", bx, y + h - 82, chosen.empty() ? "Choose a folder" : "Change the folder", kFolder, [this, chosen] { open_folder(files::is_dir(chosen) ? chosen : ""); go(Page::Folders); }, 0, 58) + 16;
+        if (!chosen.empty()) button("nofolder", bx, y + h - 82, "Stop using it", nullptr, [this] { std::string error; if (!m_library.set_value("folder", "", error)) toast(error, true); else look(); }, 0, 58);
         y += h + 28;
     }
     {
@@ -852,6 +857,67 @@ void App::settings_page() {
         c.icon(kNext, x + w - 62, y + 74, 32, kSoft);
         focus_ring("licences", at, 12);
         y += 178 + 28;
+    }
+    end_scroll(y + 12);
+}
+
+// ---- choosing a folder
+
+void App::open_folder(const std::string& path) {
+    m_folder = path;
+    m_inside.clear();
+    m_inside_images = 0;
+    if (path.empty()) {
+        std::vector<std::string> drives{"/data", "/mnt/ext0", "/mnt/ext1"};
+        for (int i = 0; i < 8; i++) drives.push_back("/mnt/usb" + std::to_string(i));
+        for (const std::string& d : drives) if (!files::list(d).empty()) m_inside.push_back(d);
+    } else for (const std::string& n : files::list(path)) {
+        if (n[0] == '.') continue;
+        if (files::is_dir(path + "/" + n)) m_inside.push_back(path + "/" + n); else m_inside_images += is_iso(n);
+    }
+    m_scroll = m_scroll_to = 0;
+    m_before.clear();
+    m_focus[focus_key(1)] = m_folder.empty() ? "f0" : "use";
+}
+
+void App::up() {
+    if (m_folder.empty()) { go(Page::Settings); return; }
+    const std::string from = m_folder, over = from.substr(0, from.rfind('/'));
+    open_folder(over.empty() || over == "/mnt" ? "" : over);
+    for (std::size_t i = 0; i < m_inside.size(); i++) if (m_inside[i] == from) m_focus["p" + std::to_string(int(Page::Folders))] = "f" + std::to_string(i);
+}
+
+void App::folders_page() {
+    const float x = 260, w = 1400;
+    begin_scroll(kHeader, kFoot);
+    float y = kHeader + 52 - m_scroll;
+    head(x, y, m_folder.empty() ? "Choose a folder" : m_folder, "Settings");
+    if (m_folder.empty()) { c.text(Font::Regular, 24, x, y + 8, "Open the drive and the folder your disc images (.iso) are in.", kBody); y += 50; }
+    else {
+        const std::string there = m_inside_images ? std::to_string(m_inside_images) + (m_inside_images == 1 ? " disc image" : " disc images") + " in this folder" : "No disc images right in this folder";
+        const float bw = button("use", x, y, "Use this folder", kCheck, [this] {
+            std::string error;
+            if (!m_library.set_value("folder", m_folder, error)) { toast(error, true); return; }
+            toast("Looking in " + m_folder);
+            look();
+            go(Page::Settings);
+        }, m_inside_images ? 1 : 0, 66);
+        c.text(Font::Medium, 24, x + bw + 28, y + 33, there, m_inside_images ? kOk : kDim);
+        y += 66 + 26;
+    }
+    if (m_inside.empty()) c.text(Font::Regular, 24, x, y + 20, m_folder.empty() ? "No drive can be read." : "No folders in here.", kDim);
+    for (std::size_t i = 0; i < m_inside.size(); i++) {
+        const std::string id = "f" + std::to_string(i);
+        const SDL_FRect at{x, y, w, 62};
+        const bool lit = item(id, at, [this, i] { open_folder(std::string(m_inside[i])); });
+        if (y < kFoot && y + 62 > kHeader) {
+            c.round(at.x, at.y, at.w, at.h, 10, lit ? kPanelHi : kPanel);
+            c.icon(kFolder, x + 24, y + 15, 32, kAmber);
+            c.text(Font::Medium, 25, x + 76, y + 31, m_folder.empty() ? m_inside[i] : m_inside[i].substr(m_folder.size() + 1), kText, Align::Left, w - 150);
+            c.icon(kNext, x + w - 52, y + 17, 28, kSoft);
+            focus_ring(id, at, 10);
+        }
+        y += 72;
     }
     end_scroll(y + 12);
 }
@@ -951,6 +1017,7 @@ void App::paint(double now) {
         case Page::Games: games_page(); break;
         case Page::Settings: settings_page(); break;
         case Page::Licences: licences_page(); break;
+        case Page::Folders: folders_page(); break;
     }
     if (m_page == Page::Games) rail();
     header();

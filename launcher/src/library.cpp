@@ -50,7 +50,7 @@ std::string serial_of(const std::string& path) {
     unsigned char s[2048];
     std::string found;
     if (sector(fd, 16, s) && std::memcmp(s + 1, "CD001", 5) == 0) {
-        std::uint32_t at = le32(s + 156 + 2), left = std::min<std::uint32_t>(le32(s + 156 + 10) / 2048, 16), file = 0;
+        std::uint32_t at = le32(s + 156 + 2), left = std::min<std::uint32_t>((le32(s + 156 + 10) + 2047) / 2048, 16), file = 0;
         for (; left && !file && sector(fd, at, s); at++, left--)
             for (int i = 0; i + 33 < 2048 && s[i]; i += s[i])
                 if (s[i + 32] >= 10 && i + 33 + 10 <= 2048 && std::memcmp(s + i + 33, "SYSTEM.CNF", 10) == 0) { file = le32(s + i + 2); break; }
@@ -63,13 +63,14 @@ std::string serial_of(const std::string& path) {
     close(fd);
     return found;
 }
-bool is_iso(const std::string& n) { return n.size() > 4 && n[0] != '.' && strcasecmp(n.c_str() + n.size() - 4, ".iso") == 0; }
 }  // namespace
+bool is_iso(const std::string& n) { return n.size() > 4 && n[0] != '.' && strcasecmp(n.c_str() + n.size() - 4, ".iso") == 0; }
 
 std::vector<Image> Library::images() const {
     std::vector<Image> out;
     const std::string others = host_other_images();
     std::vector<std::pair<std::string, bool>> places{{m_paths.images(), true}, {m_paths.data, true}};
+    if (const std::string chosen = value("folder"); !chosen.empty() && chosen != m_paths.images() && chosen != m_paths.data && ("\n" + others + "\n").find("\n" + chosen + "\n") == std::string::npos) places.push_back({chosen, false});
     for (std::size_t from = 0; from < others.size();) { const std::size_t to = std::min(others.find('\n', from), others.size()); places.push_back({others.substr(from, to - from), false}); from = to + 1; }
     for (const auto& [place, own] : places) for (const std::string& name : files::list(place)) {
         struct stat st;
@@ -85,6 +86,7 @@ std::vector<Image> Library::images() const {
         else if (!i.disc) i.why = "another game (" + i.serial + ")";
         else if (i.disc->size && i.size < i.disc->size) i.why = "still being copied, or damaged";
         else if (i.disc->size && i.size != i.disc->size) i.why = "changed: not the size of the original disc";
+        host_log((i.path + ": " + (i.serial.empty() ? "no serial" : i.serial) + ", " + std::to_string(i.size) + " bytes" + (i.why.empty() ? "" : ", " + i.why)).c_str());
         out.push_back(std::move(i));
     }
     return out;

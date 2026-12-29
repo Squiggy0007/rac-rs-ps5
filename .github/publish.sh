@@ -8,6 +8,8 @@ case "$1" in
 build)
   page latest
   if gh release view latest --json assets -q '.assets[].name' | grep -qx "update-$V.json"; then echo "build $V is published already: a new one needs a new number in VERSION"; exit 0; fi
+  newest=$(gh release view latest --json assets -q '.assets[].name' | sed -n 's/^update-\(.*\)\.json$/\1/p' | sort -V | tail -1)
+  if [[ -n "$newest" && "$(printf '%s\n' "$newest" "$V" | sort -V | tail -1)" != "$V" ]]; then echo "build $newest is newer than $V and published already"; exit 0; fi
   gh release upload latest dist/*.zip --clobber
   cp dist/update.json "update-$V.json"; gh release upload latest "update-$V.json" --clobber
   gh release upload latest dist/update.json --clobber        # last: from here on launchers see it

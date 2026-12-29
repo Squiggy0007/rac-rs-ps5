@@ -33,7 +33,7 @@ public:
     bool still() const;  // nothing moves: it need not be drawn at the screen's rate
 
 private:
-    enum class Page { Games, Settings, Licences };
+    enum class Page { Games, Settings, Licences, Folders };
     struct Item { std::string id; SDL_FRect at; int zone; std::function<void()> ok, square; std::function<void(int)> turn; };
     struct Button { std::string label; std::function<void()> run; bool primary = false, danger = false; };
     struct Dialog { std::string title, text; std::vector<Button> buttons; bool list = false; };
@@ -65,6 +65,9 @@ private:
     void games_page();
     void settings_page();
     void licences_page();
+    void folders_page();
+    void open_folder(const std::string& path);  // "": the drives
+    void up();
     void dialog();
     float job_strip(float x, float y, float w, const JobView& j);
     float notice(float x, float y, float w, const std::string& text, bool bad, float room = 0);
@@ -112,6 +115,9 @@ private:
     std::atomic<int> m_looking{0};  // 1: on its thread; 2: done, to be read
     std::atomic<bool> m_looked_once{false};
     std::uint64_t m_free = 0;
+    std::string m_folder;             // the one the Folders page shows
+    std::vector<std::string> m_inside;
+    int m_inside_images = 0;
     int m_seen_jobs = 0;
     struct DiscPose { float turn, size, right, shown; };  // degrees, of its own size, to the right, how clear
     struct DiscMove { DiscPose from, to; double start; int want; };

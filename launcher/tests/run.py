@@ -11,7 +11,7 @@ def put(path, data):
 def iso(path, name, size):
     b = bytearray(2048 * 20)
     b[16 * 2048:16 * 2048 + 6] = b"\x01CD001"
-    struct.pack_into("<I", b, 16 * 2048 + 158, 17); struct.pack_into("<I", b, 16 * 2048 + 166, 2048)
+    struct.pack_into("<I", b, 16 * 2048 + 158, 17); struct.pack_into("<I", b, 16 * 2048 + 166, 278)
     r = bytearray(46); r[0] = 46; struct.pack_into("<I", r, 2, 18); struct.pack_into("<I", r, 10, 60); r[32] = 12; r[33:45] = b"SYSTEM.CNF;1"
     b[17 * 2048:17 * 2048 + 46] = r
     t = f"BOOT2 = cdrom0:\\{name};1\r\nVER = 1.00\r\n".encode(); b[18 * 2048:18 * 2048 + len(t)] = t
