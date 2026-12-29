@@ -1,2 +1,5 @@
-- The disc image is found again: build 16 did not recognise a real disc.
-- Settings, Disc images: choose any folder on the PS5 or a USB drive for the app to look in.
+- FSR: the scene no longer pays for 4x edge smoothing on top of it. It never switched off on the PS5, which made FSR much slower than it should be.
+- Frame Generation: the made and the real pictures are spaced evenly, also below 60 frames a second.
+- Enhanced lighting: no more pale block at the edge of shiny floors while the camera turns.
+- New Game and Load Game: empty saves no longer show as Veldin first.
+- For testing: stderr.txt lists what each part of a frame costs.

@@ -186,6 +186,10 @@ fn start() -> c_int {
 	set("RAC_GSCAP_GPU", "1"); // the menus and the HUD on the GPU: on the CPU the pause menu ran at 40 fps
 	set("RUST_BACKTRACE", "0");
 	set("RAC_FPS_METER", "log"); // test builds: the frame rate on the screen and in stderr.txt
+	// where the time goes, into stderr.txt: the GPU by pass every 300 frames, the CPU every second
+	set("RAC_GPU_PASSES", "300");
+	set("RAC_GPU_LAPS", "0");
+	set("RAC_FRAME_PROFILE", "1");
 	set("RAC_PS5_ARGS", &["view", &iso, "0", "--retail-cold", "--modern-cam"].join("\u{1f}"));
 	// settings for tests, one NAME=value per line
 	if let Ok(t) = std::fs::read_to_string(data.join("env.txt")) {

@@ -10,7 +10,7 @@ use crate::viewer::upscale::{ffx, ffx_abi as abi};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // SDK 1.1.4's (ffx_framegeneration.h): the 2.x kit ffx_fg_abi.rs follows has another prepare call.
 const PREPARE: u64 = fga::EFFECT_FG | 0x04;
@@ -123,6 +123,68 @@ pub(super) struct Core {
 	stale: bool,
 	/// (since, rendered, shown) for the log.
 	count: (Option<Instant>, u32, u32),
+	later: Later,
+}
+
+/// Shows a frame half a frame's time after its in-between picture. Both are done on the GPU at nearly the same moment: shown one right
+/// after the other, the in-between one stood for one refresh and the frame for all the rest, an uneven walk below 60 frames a second.
+/// So a thread waits for the GPU to be done with the frame, then for half a frame, and shows it.
+struct Later {
+	jobs: std::sync::mpsc::Sender<Job>,
+	done: std::sync::mpsc::Receiver<Instant>,
+	busy: bool,
+	last: Option<Instant>,
+	/// The time between frames, smoothed.
+	step: Option<Duration>,
+}
+
+struct Job {
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	index: wgpu::SubmissionIndex,
+	half: Duration,
+	frame: wgpu::SurfaceTexture,
+}
+
+impl Later {
+	fn new() -> Later {
+		let (jobs, todo) = std::sync::mpsc::channel::<Job>();
+		let (tell, done) = std::sync::mpsc::channel();
+		let _ = std::thread::Builder::new().name("fgen pace".into()).spawn(move || {
+			for j in todo {
+				let _ = j.device.poll(wgpu::PollType::Wait { submission_index: Some(j.index), timeout: Some(Duration::from_millis(200)) });
+				std::thread::sleep(j.half);
+				j.queue.present(j.frame);
+				if tell.send(Instant::now()).is_err() {
+					break;
+				}
+			}
+		});
+		Later { jobs, done, busy: false, last: None, step: None }
+	}
+
+	fn give(&mut self, j: Job) {
+		match self.jobs.send(j) {
+			Ok(()) => self.busy = true,
+			// no thread: at once
+			Err(e) => e.0.queue.present(e.0.frame),
+		}
+	}
+
+	/// The last frame is shown (one window picture at a time can be held). The time between frames, once known.
+	fn wait(&mut self) -> Option<Duration> {
+		if std::mem::take(&mut self.busy) {
+			let _ = self.done.recv_timeout(Duration::from_millis(500));
+		}
+		let now = Instant::now();
+		if let Some(d) = self.last.replace(now).map(|t| now - t) {
+			self.step = Some(match self.step {
+				Some(s) if d < s * 3 => (s * 7 + d) / 8,
+				_ => d,
+			});
+		}
+		self.step
+	}
 }
 
 // SAFETY: the context is only used under the mutex around `Core`.
@@ -189,6 +251,7 @@ impl Core {
 			errors: 0,
 			stale: false,
 			count: (None, 0, 0),
+			later: Later::new(),
 		})
 	}
 
@@ -313,8 +376,8 @@ impl Core {
 		}
 	}
 
-	/// Shows `t`. False: no window picture was free.
-	fn show(&mut self, surf: &wgpu::Surface<'static>, q: &wgpu::Queue, t: &wgpu::Texture) -> bool {
+	/// Shows `t`, at once or `later` (`Later`). False: no window picture was free.
+	fn show(&mut self, surf: &wgpu::Surface<'static>, q: &wgpu::Queue, t: &wgpu::Texture, later: Option<Duration>) -> bool {
 		use wgpu::CurrentSurfaceTexture as C;
 		let f = match surf.get_current_texture() {
 			C::Success(f) | C::Suboptimal(f) => f,
@@ -326,20 +389,27 @@ impl Core {
 		};
 		let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen show") });
 		self.blit.copy(&self.device, &mut enc, &t.create_view(&Default::default()), &f.texture.create_view(&Default::default()));
-		q.submit([enc.finish()]);
-		q.present(f);
+		let index = q.submit([enc.finish()]);
+		match later {
+			Some(half) => self.later.give(Job { device: self.device.clone(), queue: q.clone(), index, half, frame: f }),
+			None => q.present(f),
+		}
 		true
 	}
 
 	/// The frame's end, after its submit: the in-between picture, then the frame.
 	fn present(&mut self, surf: &wgpu::Surface<'static>, q: &wgpu::Queue) {
 		let mut shown = 0;
+		let done = self.later.wait();
+		let mut half = None;
 		if self.generate(q) {
 			let t = self.gen_tex.clone();
-			shown += self.show(surf, q, &t) as u32;
+			shown += self.show(surf, q, &t, None) as u32;
+			// Half the time between the last frames; at the display's own pace the queue spaces the pictures by itself.
+			half = done.filter(|t| *t > Duration::from_millis(18)).map(|t| t.min(Duration::from_millis(70)) / 2 - Duration::from_millis(2));
 		}
 		let t = self.back.clone();
-		shown += self.show(surf, q, &t) as u32;
+		shown += self.show(surf, q, &t, half) as u32;
 		let now = Instant::now();
 		let since = *self.count.0.get_or_insert(now);
 		(self.count.1, self.count.2) = (self.count.1 + 1, self.count.2 + shown);
@@ -353,6 +423,7 @@ impl Core {
 
 impl Drop for Core {
 	fn drop(&mut self) {
+		self.later.wait();
 		let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 		// SAFETY: the GPU is done with it.
 		unsafe { (self.fns.destroy)(&mut self.ctx, std::ptr::null()) };
@@ -433,7 +504,9 @@ impl State {
 		}
 		self.deep = self.core.is_some();
 		if let Some(c) = &self.core {
-			lock(c).stale = false;
+			let mut c = lock(c);
+			c.later.wait();
+			c.stale = false;
 			config.desired_maximum_frame_latency = LATENCY;
 		}
 		config

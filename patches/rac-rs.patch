@@ -489,6 +489,52 @@ index 26b8f36..96ed425 100644
  }
 -
 +
+diff --git a/rac-rs/src/engine/viewer/metalfx.wgsl b/rac-rs/src/engine/viewer/metalfx.wgsl
+index e2ddc90..cd72352 100644
+--- a/rac-rs/src/engine/viewer/metalfx.wgsl
++++ b/rac-rs/src/engine/viewer/metalfx.wgsl
+@@ -340,8 +340,10 @@ fn metal_scene(uv: vec2<f32>, lod: f32) -> vec3<f32> {
+ fn metal_local(p: vec3<f32>) -> vec4<f32> {
+ 	if (u.metal[2].z < 0.5 || u.keep_tail.x > 0.0) { return vec4<f32>(0.0); }
+ 	let a = metal_ssr_at(mat4x4<f32>(u.metal[4], u.metal[5], u.metal[6], u.metal[7]), p);
+-	if (a.z <= 0.1 || any(a.xy < vec2<f32>(0.0)) || any(a.xy > vec2<f32>(1.0))) { return vec4<f32>(0.0); }
+-	return vec4<f32>(metal_scene(a.xy, MK_LOCAL_LOD), 1.0);
++	if (a.z <= 0.1) { return vec4<f32>(0.0); }
++	// [PS5] A point that came into view since last frame takes what its nearest edge saw: with nothing there, a camera pan at a low
++	// frame rate drew a pale block with a straight edge on shiny floors.
++	return vec4<f32>(metal_scene(clamp(a.xy, vec2<f32>(0.0), vec2<f32>(1.0)), MK_LOCAL_LOD), 1.0);
+ }
+ 
+ // What the camera saw last frame straight along direction r (the scene "at infinity" that way: a far wall, the sky through a
+diff --git a/rac-rs/src/engine/viewer/scene_msaa.rs b/rac-rs/src/engine/viewer/scene_msaa.rs
+index dbe9f9b..4b601cc 100644
+--- a/rac-rs/src/engine/viewer/scene_msaa.rs
++++ b/rac-rs/src/engine/viewer/scene_msaa.rs
+@@ -86,7 +86,8 @@ pub fn device_made(usages: wgpu::TextureUsages, backend: wgpu::Backend) {
+ 		let (loader, upscaler) = super::upscale::ffx::dll_names(b);
+ 		dir.as_ref().is_some_and(|d| d.join(loader).is_file() && d.join(upscaler).is_file())
+ 	};
+-	FSR_DLLS.store(cfg!(windows) && b.is_some_and(there), Ordering::Relaxed);
++	// [PS5] FSR is linked into the app: no files to look for.
++	FSR_DLLS.store(cfg!(target_vendor = "sie") || cfg!(windows) && b.is_some_and(there), Ordering::Relaxed);
+ 	DEVICE_SEEN.store(true, Ordering::Relaxed);
+ }
+ 
+diff --git a/rac-rs/src/engine/viewer/skyvis.wgsl b/rac-rs/src/engine/viewer/skyvis.wgsl
+index 4b9dfeb..470585b 100644
+--- a/rac-rs/src/engine/viewer/skyvis.wgsl
++++ b/rac-rs/src/engine/viewer/skyvis.wgsl
+@@ -54,8 +54,8 @@ fn skyvis_sun(p: vec3<f32>, r: vec3<f32>) -> vec2<f32> {
+ fn skyvis_screen(vp: mat4x4<f32>, p: vec3<f32>, r: vec3<f32>, rad: f32) -> vec2<f32> {
+ 	let a = vp * vec4<f32>(p, 1.0);
+ 	if (a.w <= 0.1) { return vec2<f32>(1.0, 0.0); }
+-	let na = a.xy / a.w;
+-	if (max(abs(na.x), abs(na.y)) >= 1.0) { return vec2<f32>(1.0, 0.0); }
++	// [PS5] Off last frame's picture (it came into view since): as at its nearest edge, not open sky (metalfx.wgsl `metal_local`).
++	let na = clamp(a.xy / a.w, vec2<f32>(-0.999), vec2<f32>(0.999));
+ 	let c = vp * vec4<f32>(r, 0.0);
+ 	var e = c.xy / max(c.w, 1e-4);
+ 	var trust = 0.0;
 diff --git a/rac-rs/src/engine/viewer/upscale.rs b/rac-rs/src/engine/viewer/upscale.rs
 index 42ae30e..fd6d63b 100644
 --- a/rac-rs/src/engine/viewer/upscale.rs
@@ -672,6 +718,22 @@ index 5a9a14d..d80cf03 100644
  	// `rac-rs omni-host-abi`: one line about the mod loader interface, then exit (the launcher asks before it updates the loader). Before anything starts.
  	if omni::hostabi::asked(&args) {
  		return ExitCode::SUCCESS;
+diff --git a/rac-rs/src/rac1/retail/menu_model/view.rs b/rac-rs/src/rac1/retail/menu_model/view.rs
+index 03eff4a..644a3b7 100644
+--- a/rac-rs/src/rac1/retail/menu_model/view.rs
++++ b/rac-rs/src/rac1/retail/menu_model/view.rs
+@@ -194,6 +194,11 @@ pub fn slot_views_of(slots: &[Option<super::extra::Slot>], english: bool, text:
+ 		.iter()
+ 		.map(|s| {
+ 			let &(level, bolts, frames, d) = s.as_ref()?;
++			// [PS5] The game reads the card's saves one after the other; until it comes to a slot its memory is zeros, which showed as
++			// "Veldin, 0 bolts" and went away one by one. A save has a date and a play time.
++			if (level, bolts, frames, d) == (0, 0, 0, [0; 3]) {
++				return None;
++			}
+ 			Some(SlotView {
+ 				level,
+ 				name: kept(slot_planet_name(level, english, text), level),
 diff --git a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs b/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
 index 1775875..5ae4929 100644
 --- a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
