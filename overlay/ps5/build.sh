@@ -53,7 +53,9 @@ RUNTIME_OBJS=("$BUILD/obj/malloc_shim.o" "$BUILD/obj/app_crt.o" "$BUILD/obj/app_
 # (evo_dns.c's log, evo_boot_log, is shell/main.c's since V10: into ruffle.log, not the kit's boot.log)
 "$TCC" -std=gnu11 -O2 -Wall -mavx2 "${TFLAGS[@]}" -DDATA_DIR="\"$DATA_DIR\"" -c "$HERE/shell/speed.c" -o "$BUILD/obj/speed.o"
 "$TCC" -std=gnu11 -O2 -Wall -Wno-incompatible-library-redeclaration -mavx2 -fno-builtin "${TFLAGS[@]}" -c "$HERE/shell/mem.c" -o "$BUILD/obj/mem.o"
-OBJS=("$BUILD/obj/mem.o" "$BUILD/obj/main.o" "$BUILD/obj/speed.o" "$BUILD/obj/pad.o" "$BUILD/obj/libc_fixes.o")
+"$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -c "$HERE/shell/driver.c" -o "$BUILD/obj/driver.o"
+"$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -c "$HERE/shell/stacks.c" -o "$BUILD/obj/stacks.o"
+OBJS=("$BUILD/obj/stacks.o" "$BUILD/obj/driver.o" "$BUILD/obj/mem.o" "$BUILD/obj/main.o" "$BUILD/obj/speed.o" "$BUILD/obj/pad.o" "$BUILD/obj/libc_fixes.o")
 
 # --- 4. the RADV link recipe (PS5_Vulkan tools/radv-link.sh) ----------------------------------------
 export PS5_CLANG="$LLVM_BIN/clang"        # for Clang's builtins archive (__emutls_get_address)
@@ -148,7 +150,8 @@ link_app() {
     # (posix_spawn_file_actions_addchdir_np) resolve the same way.
     "$LLDX" -T "$NATIVE/ps5-pie.ld" --eh-frame-hdr --allow-multiple-definition \
         --no-dynamic-linker -z nodynamic-undefined-weak \
-        --wrap=ioctl --wrap=write --wrap=writev --wrap=clock_gettime --wrap=sysconf --wrap=cpuset_getaffinity --wrap=radv_ps5_sleep_us --wrap=pthread_set_name_np "${radv_link_flags[@]}" \
+        --wrap=ioctl --wrap=write --wrap=writev --wrap=clock_gettime --wrap=sysconf --wrap=cpuset_getaffinity --wrap=radv_ps5_sleep_us --wrap=pthread_set_name_np \
+        --wrap=pthread_attr_setstacksize --wrap=sceAgcDriverSubmitDcb --wrap=sceAgcSuspendPoint --wrap=sceVideoOutOpen --wrap=sceVideoOutConfigureOutput --wrap=fprintf --wrap=vfprintf "${radv_link_flags[@]}" \
         --version-script "$NATIVE/app-symbols.map" --exclude-libs=ALL --error-limit=0 \
         -L "$BUILD/obj" -e _start -o "$BUILD/llvm-pie.elf" \
         "${RUNTIME_OBJS[@]}" "${OBJS[@]}" "$@" "${PRX_STUB_SOS[@]}" \

@@ -214,6 +214,10 @@ fn start() -> c_int {
 	// The HUD and menus are drawn on the GPU too, behind the frame before in the same queue: a frame that wanted its own field's HUD
 	// stood still until the GPU was done with that frame. It takes the HUD of one field ago (17 ms), which is ready.
 	set("RAC_RETAIL_OV_DELAY", "1");
+	// reading the game's state on a helper from the start: the automatic trial fell into a quiet moment and chose the slower way
+	set("RAC_SNAP_PAR", "1");
+	// a texture pack's pictures
+	set("RAC_TEXPACK_THREADS", "5");
 	set("RAC_PERF_LOG", "1");
 	// where the time goes, into stderr.txt: the CPU every second
 	// (not the GPU: RAC_GPU_PASSES=300 in env.txt; its read-back stood in the main thread's way for 5 ms a frame)

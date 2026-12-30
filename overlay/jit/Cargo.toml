@@ -24,3 +24,7 @@ path = "src/bin/fronts.rs"
 [[bin]]
 name = "list2"
 path = "src/bin/list2.rs"
+
+[[bin]]
+name = "vucheck"
+path = "src/bin/vucheck.rs"

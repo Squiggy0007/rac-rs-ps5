@@ -1,3 +1,24 @@
+diff --git a/oracle/src/hle.rs b/oracle/src/hle.rs
+index ca9bb6c..e8cbc8f 100644
+--- a/oracle/src/hle.rs
++++ b/oracle/src/hle.rs
+@@ -57,8 +57,15 @@ impl Cpu {
+             }
+             0x42..=0x46 => a0 as i64,
+             // FlushCache / iFlushCache: the game runs code it just copied (a level's overlay at loader state 7).
++            // PS5 port: 0 only writes the data cache back (dozens a field, before DMA); new code needs the instruction cache thrown
++            // away (2), which the games do wherever they load code. 0 still counts once in some four million instructions.
+             0x64 | 0x68 => {
+-                self.rec_flush = true;
++                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++                use std::sync::atomic::Ordering::Relaxed;
++                if a0 as u32 != 0 || self.icount.abs_diff(LAST.load(Relaxed)) > 4_000_000 {
++                    LAST.store(self.icount, Relaxed);
++                    self.rec_flush = true;
++                }
+                 0
+             }
+             // SetVSyncFlag(int *flag, u64 *csr): written at the next vblank.
 diff --git a/oracle/src/hostmark.rs b/oracle/src/hostmark.rs
 index dd702fc..f89d5f9 100644
 --- a/oracle/src/hostmark.rs
@@ -17,7 +38,7 @@ index dd702fc..f89d5f9 100644
      #[inline]
      pub fn enter(&self, kind: Kind, pc: u32) -> Mark {
 diff --git a/oracle/src/lib.rs b/oracle/src/lib.rs
-index a4babb4..4152726 100644
+index a4babb4..5726460 100644
 --- a/oracle/src/lib.rs
 +++ b/oracle/src/lib.rs
 @@ -13,7 +13,7 @@ macro_rules! env_on {
@@ -37,6 +58,15 @@ index a4babb4..4152726 100644
  pub mod fnprof_rt;
  pub mod gs;
  pub mod hle;
+@@ -40,7 +41,7 @@ pub mod rec;
+ pub mod rc2;
+ pub mod rc1core;
+ pub mod vif;
+-mod vu;
++pub mod vu;
+ mod vu0_prog0;
+ mod vu0_prog1;
+ mod vu0_prog1b;
 @@ -623,7 +624,10 @@ impl Machine {
                      // A new level's overlay: its recompiled functions (none while the loader replaces the overlay).
                      let lvl = rec::level_key(&c.mem);
@@ -230,10 +260,29 @@ index 9d534a8..2fe4dfc 100644
      /// FUN_00118bd0 +0x40 (`crate::POLL_HEAD`), which spins there while no vsync callback is registered: after the PAL 50/60
      /// Hz switch on the title menu, in level loads and in levels whose start does not register it again (e.g. Load Game).
 diff --git a/oracle/src/vu.rs b/oracle/src/vu.rs
-index e5a1859..e5b4e05 100644
+index e5a1859..b1c21c4 100644
 --- a/oracle/src/vu.rs
 +++ b/oracle/src/vu.rs
-@@ -62,7 +62,7 @@ impl Cpu {
+@@ -18,6 +18,18 @@ use crate::fpu::{self, CSR_CHOP};
+ /// leaves VPU_STAT at 0.
+ const VPU_BUSY: u32 = 1;
+ 
++/// PS5 port: what is on its way in the middle of a run, in cycles from now (`Cpu::vu0_exec_interp_from`).
++pub struct Flight {
++    pub ready: [[u8; 4]; 33],
++    pub q: Option<(u8, u32)>,
++    /// (cycles, clip?, value), oldest first
++    pub flags: Vec<(u8, bool, u32)>,
++    /// the newest clip result
++    pub clip: u32,
++    /// the next pair is the last
++    pub end: bool,
++}
++
+ impl Cpu {
+     // The upper ops live in ee-core (vu.rs there), where the generated code inlines them.
+     #[inline(always)] pub fn vu_upper(&self, op: u32, clip_prev: u32) -> Result<Up, String> { self.core().vu_upper(op, clip_prev) }
+@@ -62,7 +74,7 @@ impl Cpu {
  
      /// True when the pairs t ..= pc + 8 are a pure wait loop: upper NOP, lower NOP or branch (B, IBEQ, ..), no
      /// other side effect. `pc` holds the branch that jumps back to `t`.
@@ -242,7 +291,43 @@ index e5a1859..e5b4e05 100644
          let end = pc + 8;
          if end - t > 64 {
              return false;
-@@ -241,6 +241,17 @@ impl Cpu {
+@@ -85,9 +97,14 @@ impl Cpu {
+ 
+     /// Runs `run` until the E bit (the run ends) or a wait loop that only the EE can end (the run is parked in
+     /// VPU_STAT with its pc at the loop head). Returns the cycles run.
+-    pub(crate) fn vu0_exec_interp(&mut self, mut pc: usize) -> Result<u64, String> {
++    pub(crate) fn vu0_exec_interp(&mut self, pc: usize) -> Result<u64, String> {
+         // Starting or resuming: nothing is in flight (a parked program let everything land), the clip flag
+         // register holds the newest clip result.
++        self.vu0_exec_interp_from(pc, None)
++    }
++
++    /// PS5 port: `vu0_exec_interp`, or the rest of a run that built code (ee-jit) began: `from` is what was on its way.
++    pub fn vu0_exec_interp_from(&mut self, mut pc: usize, from: Option<&Flight>) -> Result<u64, String> {
+         let (mut cyc, mut clip_latest) = (0u64, self.vi[18]);
+         // MXCSR stays at round-toward-zero / DAZ / FTZ for the whole run instead of switching for every float op.
+         let _chop = fpu::ChopGuard::new();
+@@ -99,6 +116,19 @@ impl Cpu {
+         let (mut fh, mut fnn) = (0usize, 0usize);
+         let mut taken: Option<usize> = None;
+         let mut end_next = false;
++        if let Some(f) = from {
++            clip_latest = f.clip;
++            for (r, v) in ready.iter_mut().zip(&f.ready) {
++                *r = v.map(u64::from);
++            }
++            q_pend = f.q.map(|(c, v)| (c as u64, v));
++            for &(c, clip, v) in &f.flags {
++                let st = if clip { 0 } else { ((v & 0xf != 0) as u32) | (((v & 0xf0 != 0) as u32) << 1) };
++                fl[fnn] = (c as u64, clip as u8, v, st);
++                fnn += 1;
++            }
++            end_next = f.end;
++        }
+         let mut parked = false;
+         let mut capped = true;
+         let mut pairs = 0u64;
+@@ -241,6 +271,17 @@ impl Cpu {
          Ok(cyc)
      }
  
@@ -285,6 +370,60 @@ index ece7716..b75a01f 100644
          if self.vu0_aot.prof {
              let t0 = rdtsc();
              let r = self.vu0_exec_interp(pc);
+diff --git a/rac-rs/src/engine/fmv/player.rs b/rac-rs/src/engine/fmv/player.rs
+index c95f6db..c563aa3 100644
+--- a/rac-rs/src/engine/fmv/player.rs
++++ b/rac-rs/src/engine/fmv/player.rs
+@@ -132,6 +132,8 @@ pub struct Player {
+ 	log: Option<SyncLog>,
+ 	/// Test-only delays (`Knobs`).
+ 	knobs: Knobs,
++	/// Pictures shown, passed over, and the time (90 kHz) of the last one after the first.
++	seen: [u64; 3],
+ 	/// When the player started (the knobs' time base).
+ 	t0: Instant,
+ }
+@@ -290,7 +292,7 @@ impl Player {
+ 		let (s2, a2, iso) = (shared.clone(), stream.clone(), iso.to_string());
+ 		let (lba, bytes, fps) = (movie.lba, movie.bytes, movie.fps);
+ 		let worker = std::thread::spawn(move || run(iso, lba, bytes, track, fps, s2, a2));
+-		Player { shared, audio: stream, worker: Some(worker), started: false, wall: None, first_pts: None, current: None, finished: false, moved: None, starved: false, lat: None, log: SyncLog::open(&format!("lba {} bytes {} fps {}", movie.lba, movie.bytes, movie.fps)), knobs: Knobs::from_env(), t0: Instant::now() }
++		Player { shared, audio: stream, worker: Some(worker), started: false, wall: None, first_pts: None, current: None, finished: false, moved: None, starved: false, lat: None, log: SyncLog::open(&format!("lba {} bytes {} fps {}", movie.lba, movie.bytes, movie.fps)), knobs: Knobs::from_env(), seen: [0; 3], t0: Instant::now() }
+ 	}
+ 
+ 	/// Clock in 90 kHz ticks of the stream's PTS timeline: what is HEARD at the speaker (the device clock less the output latency) while
+@@ -394,8 +396,13 @@ impl Player {
+ 		let mut out = None;
+ 		let mut q = self.shared.video.lock().unwrap();
+ 		while q.front().is_some_and(|f| f.pts.unwrap_or(0) <= now) {
++			self.seen[1] += out.is_some() as u64;
+ 			out = q.pop_front();
+ 		}
++		if let Some(p) = out.as_ref().and_then(|f| f.pts) {
++			self.seen[0] += 1;
++			self.seen[2] = p.saturating_sub(self.first_pts.unwrap_or(p));
++		}
+ 		let left = q.len();
+ 		drop(q);
+ 		if let Some(l) = self.log.as_mut() {
+@@ -429,6 +436,8 @@ pub fn display_aspect(code: u8, w: u32, h: u32) -> f32 {
+ 
+ impl Drop for Player {
+ 	fn drop(&mut self) {
++		let [shown, passed, last] = self.seen;
++		eprintln!("fmv: {shown} pictures shown, {passed} passed over, the last at {:.2} s; output delay {:.1} ms", last as f64 / 90000.0, self.lat.unwrap_or(0.0));
+ 		self.shared.stop.store(true, Ordering::Relaxed);
+ 		if let Some(a) = &self.audio {
+ 			a.close();
+@@ -494,7 +503,7 @@ mod tests {
+ 		stream.set_playing(true);
+ 		let frame = Frame { width: 2, height: 2, y: vec![0; 4], cb: vec![0], cr: vec![0], pts: Some(90_000_000), picture_structure: 3, top_field_first: true, progressive: true, repeat_first_field: false, aspect_ratio_information: 2, frame_rate_code: 3, temporal_reference: 0, coding_type: 1 };
+ 		let shared = Arc::new(Shared::new(VecDeque::from(vec![frame; queued]), Some(0)));
+-		let p = Player { shared, audio: Some(stream), worker: None, started: true, wall: None, first_pts: None, current: None, finished: false, moved: None, starved: false, lat: None, log: None, knobs: Knobs::off(), t0: Instant::now() };
++		let p = Player { shared, audio: Some(stream), worker: None, started: true, wall: None, first_pts: None, current: None, finished: false, moved: None, starved: false, lat: None, log: None, knobs: Knobs::off(), seen: [0; 3], t0: Instant::now() };
+ 		(p, mix)
+ 	}
+ 
 diff --git a/rac-rs/src/engine/gscap.rs b/rac-rs/src/engine/gscap.rs
 index 6cab1da..dfcec44 100644
 --- a/rac-rs/src/engine/gscap.rs
@@ -476,6 +615,99 @@ index 63f070f..3299c6e 100644
              self.gpu_publish(gpu::CUR, blank);
          }
          if self.gpu.is_some() {
+diff --git a/rac-rs/src/engine/lib.rs b/rac-rs/src/engine/lib.rs
+index f7859ac..0b7d73a 100644
+--- a/rac-rs/src/engine/lib.rs
++++ b/rac-rs/src/engine/lib.rs
+@@ -57,6 +57,7 @@ pub mod shadowgeom;
+ pub mod splitview;
+ pub mod debug_assist;
+ pub mod spumix;
++pub mod soundsync;
+ pub mod spurev;
+ pub mod texfilter;
+ pub mod metal_option;
+diff --git a/rac-rs/src/engine/spumix.rs b/rac-rs/src/engine/spumix.rs
+index d3c9d2c..79abfde 100644
+--- a/rac-rs/src/engine/spumix.rs
++++ b/rac-rs/src/engine/spumix.rs
+@@ -32,7 +32,8 @@ pub const SAMPLES_PER_TICK: u64 = 200;
+ /// Lead of the live timeline over the mixer clock: two PAL fields (the oracle hands the events over once per field).
+ const LIVE_LEAD: i64 = 1920;
+ /// A live timeline that drifts from the lead by more than this (late or far ahead) is re-anchored.
+-const LIVE_SLACK: i64 = 4 * 960;
++/// (soundsync.rs keeps it near the lead; only a jump of the game's clock gets this far.)
++const LIVE_SLACK: i64 = 24_000;
+ 
+ /// One register write with the bank its SSA points into (`Reg::Ssa` only) or, for the host event `Reg::StreamSrc`, the ADPCM
+ /// data of the stream the voice plays from now on (shared with the oracle's voice, the oracle appends queued parts to it).
+@@ -98,6 +99,9 @@ pub struct SpuVoices {
+ 	anchored: bool,
+ 	/// Highest sample position an event was scheduled at.
+ 	last_at: i64,
++	/// The driver tick the game has reached (every push is one field), and the last one an event told.
++	game: f64,
++	told: f64,
+ 	/// Applied key-ons (sample position, voice) when logging (verification).
+ 	kons: Option<Vec<(i64, usize)>>,
+ }
+@@ -148,6 +152,8 @@ impl SpuVoices {
+ 			live,
+ 			anchored: !live,
+ 			last_at: 0,
++			game: t0 as f64,
++			told: t0 as f64,
+ 			kons: None,
+ 		};
+ 		s.sync_core(&core, true);
+@@ -196,7 +202,11 @@ impl SpuVoices {
+ 	/// Queues the writes of one batch (oracle order). Offline, event tick T lands at sample `200 * (T - T0)`. Live, the
+ 	/// first batch anchors the timeline `LIVE_LEAD` samples ahead of the audio clock and later drift re-anchors it.
+ 	pub fn push(&mut self, ev: Vec<Ev>) {
++		let ticks = 240.0 / crate::field::field_rate() as f64;
++		self.game += ticks;
+ 		let Some(first) = ev.first() else { return };
++		self.told = ev.last().map_or(0, |e| e.w.tick) as f64;
++		self.game = self.game.min(first.w.tick as f64 + ticks).max(self.told);
+ 		crate::audio::ST_SPU_PUSH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+ 		if self.live {
+ 			let lead = |s: &SpuVoices| s.base + SAMPLES_PER_TICK as i64 * first.w.tick as i64 - s.pos;
+@@ -218,6 +228,12 @@ impl SpuVoices {
+ 		}
+ 	}
+ 
++	/// Live: samples of game time left to play up to the end of the last field, and up to its last event. None before the first event.
++	pub fn leads(&self) -> Option<(i64, i64)> {
++		let at = |t: f64| self.base + (SAMPLES_PER_TICK as f64 * t) as i64 - self.pos;
++		(self.live && self.anchored).then(|| (at(self.game), at(self.told)))
++	}
++
+ 	/// Applies the queued writes that are due at the current position (the oracle applies a tick's writes after the tick's
+ 	/// samples; this settles the mixer at that point without running a sample).
+ 	pub fn flush_due(&mut self) {
+@@ -438,11 +454,12 @@ pub struct Resampler {
+ 	phase: f64,
+ 	prev: Frame,
+ 	next: Frame,
++	sync: crate::soundsync::SoundSync,
+ }
+ 
+ impl Resampler {
+ 	pub fn new(out_rate: f64) -> Resampler {
+-		Resampler { step: 48000.0 / out_rate, phase: 0.0, prev: Frame::default(), next: Frame::default() }
++		Resampler { step: 48000.0 / out_rate, phase: 0.0, prev: Frame::default(), next: Frame::default(), sync: crate::soundsync::SoundSync::new() }
+ 	}
+ 
+ 	/// The device-rate frame: dry and wet as f32 (full scale 1.0) and the master multipliers.
+@@ -456,7 +473,7 @@ impl Resampler {
+ 		while self.phase >= 1.0 {
+ 			self.phase -= 1.0;
+ 			self.prev = self.next;
+-			self.next = spu.frame();
++			self.next = self.sync.frame(spu);
+ 		}
+ 		out
+ 	}
 diff --git a/rac-rs/src/engine/viewer.rs b/rac-rs/src/engine/viewer.rs
 index bc7331c..6484232 100644
 --- a/rac-rs/src/engine/viewer.rs
@@ -931,10 +1163,28 @@ index e2ddc90..cd72352 100644
  
  // What the camera saw last frame straight along direction r (the scene "at infinity" that way: a far wall, the sky through a
 diff --git a/rac-rs/src/engine/viewer/pace.rs b/rac-rs/src/engine/viewer/pace.rs
-index 65b0bae..1c71563 100644
+index 65b0bae..bc57224 100644
 --- a/rac-rs/src/engine/viewer/pace.rs
 +++ b/rac-rs/src/engine/viewer/pace.rs
-@@ -92,9 +92,30 @@ impl Pace {
+@@ -27,6 +27,8 @@ pub struct Pace {
+ 	env: Option<u32>,
+ 	/// What the period was made for: the FPS limit row's value, a Fifo swapchain, lockstep mode.
+ 	made_for: (u32, bool, bool, u32),
++	/// The last line in the log.
++	said: Option<(u32, u32, u32, u32, bool)>,
+ }
+ 
+ /// The real frames a second for a cap on the DISPLAYED rate with frame generation making `factor` shown frames per real one (GitHub #102:
+@@ -72,7 +74,7 @@ fn period_for(n: u32, mhz: u32, fifo: bool, lockstep: bool) -> Option<Duration>
+ 
+ impl Pace {
+ 	pub fn new() -> Pace {
+-		Pace { next: None, period: None, checked: None, made_for: (0, false, false, 1), env: std::env::var("RAC_FPS_CAP").ok().and_then(|v| v.trim().parse().ok()) }
++		Pace { next: None, period: None, checked: None, made_for: (0, false, false, 1), said: None, env: std::env::var("RAC_FPS_CAP").ok().and_then(|v| v.trim().parse().ok()) }
+ 	}
+ 
+ 	/// End of a redraw: sleeps until this frame's slot is over. `fifo`: the swapchain is vsynced; `lockstep`: `Retail::lockstep`.
+@@ -92,9 +94,35 @@ impl Pace {
  			self.made_for = made_for;
  			self.checked = Some(now);
  			let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60000);
@@ -962,11 +1212,16 @@ index 65b0bae..1c71563 100644
 +				if made_for.3 <= 1 && even { 60 } else { real }
 +			};
 +			self.period = period_for(real, mhz, fifo, lockstep);
-+			eprintln!("pace: limit {limit}, display {hz} Hz, {} shown a frame: {real} drawn a second at most", made_for.3);
++			// once per change: this is looked at again every two seconds
++			let now_set = (limit, mhz, made_for.3, real, lockstep);
++			if self.said != Some(now_set) {
++				self.said = Some(now_set);
++				eprintln!("pace: limit {limit}, display {:.2} Hz, {} shown a frame: {}", mhz as f64 / 1000.0, made_for.3, self.period.map_or("no wait of its own".to_string(), |p| format!("one drawn every {:.2} ms", p.as_secs_f64() * 1000.0)));
++			}
  		}
  		let Some(period) = self.period else {
  			self.next = None;
-@@ -113,6 +134,14 @@ impl Pace {
+@@ -113,6 +141,14 @@ impl Pace {
  	}
  }
  
@@ -981,6 +1236,19 @@ index 65b0bae..1c71563 100644
  #[cfg(test)]
  mod tests {
  	use super::*;
+@@ -163,10 +199,11 @@ mod tests {
+ 	fn fifo_slots_are_whole_refresh_intervals_or_the_plain_period() {
+ 		// (refresh mHz, limit, whole intervals per frame; 0 = no sleep; u64::MAX = plain 1/limit)
+ 		const PLAIN: u64 = u64::MAX;
+-		let cases: [(u32, u32, u64); 15] = [
++		let cases: [(u32, u32, u64); 18] = [
+ 			(59940, 30, 2), (59940, 60, 0), (59940, 120, 0),
+ 			(60000, 30, 2), (60000, 60, 0), (60000, 120, 0),
+ 			(120000, 60, 2), (120000, 30, 4),
++			(119880, 60, 2), (119880, 30, 4), (119880, 120, 0),
+ 			(144000, 72, 2), (144000, 60, PLAIN), (144000, 120, PLAIN),
+ 			(165000, 60, PLAIN), (165000, 30, PLAIN), (165000, 120, PLAIN), (144000, 144, 0),
+ 		];
 diff --git a/rac-rs/src/engine/viewer/passtime.rs b/rac-rs/src/engine/viewer/passtime.rs
 index cf31170..0240290 100644
 --- a/rac-rs/src/engine/viewer/passtime.rs
@@ -1425,7 +1693,7 @@ index 8c8ba86..d126adb 100644
  /// The click latch of the left (0, Circle) and middle (1, Triangle) mouse buttons: fields each still counts as held.
  #[derive(Default)]
 diff --git a/rac-rs/src/rac1/retail/capture.rs b/rac-rs/src/rac1/retail/capture.rs
-index ceb5a4b..124eccb 100644
+index ceb5a4b..99c4be4 100644
 --- a/rac-rs/src/rac1/retail/capture.rs
 +++ b/rac-rs/src/rac1/retail/capture.rs
 @@ -63,6 +63,9 @@ const GS_WAIT_MS: u128 = 500;
@@ -1461,7 +1729,28 @@ index ceb5a4b..124eccb 100644
  			let mut ends_seen = 0u64;
  			let mut put = |tag: u64, mut o: gscap::Overlay| {
  				if ovhash {
-@@ -327,7 +339,7 @@ mod late_tests {
+@@ -311,13 +323,18 @@ impl CapTake {
+ 	fn take_above(&self, field: u64, delay: u64, keep: u64) -> Option<gscap::Overlay> {
+ 		let want = field.saturating_sub(delay);
+ 		let t = std::time::Instant::now();
+-		while self.ends.load(Ordering::SeqCst) < want && !self.dead.load(Ordering::SeqCst) && t.elapsed().as_millis() <= GS_WAIT_MS {
++		// [PS5] A deferred take (the drawing thread's) waits for no picture that is only a little late: the one shown stays, and the late
++		// one comes with the next field. The capture's submit can stand behind a whole frame of the window's in the driver, and every
++		// frame stood still for it 5 to 7 ms, 18 in the pause menu. (Also the front end's at the end of a field.)
++		let behind = want.saturating_sub(self.ends.load(Ordering::SeqCst));
++		let wait = !(cfg!(target_vendor = "sie") && keep == 0 && delay > 0 && (1..=3).contains(&behind));
++		while wait && self.ends.load(Ordering::SeqCst) < want && !self.dead.load(Ordering::SeqCst) && t.elapsed().as_millis() <= GS_WAIT_MS {
+ 			std::thread::sleep(std::time::Duration::from_micros(100));
+ 		}
+ 		crate::viewer::framecsv::wait('T', t);
+ 		let mut q = self.slot.lock().ok()?;
+ 		let lo = q.partition_point(|(f, _)| *f <= keep);
+-		let hi = q.partition_point(|(f, _)| *f <= want);
++		let hi = q.partition_point(|(f, _)| *f <= want).max(lo);
+ 		if hi > lo { q.drain(lo..hi).last().map(|(_, o)| o) } else { None }
+ 	}
+ }
+@@ -327,7 +344,7 @@ mod late_tests {
  	use super::*;
  
  	fn ov(field: u64) -> gscap::Overlay {

@@ -16,11 +16,21 @@ mod window;
 /// The size of the picture (width << 32 | height); the app sets it from the display before the window opens.
 static SIZE: AtomicU64 = AtomicU64::new((1920 << 32) | 1080);
 static REFRESH_MHZ: AtomicU64 = AtomicU64::new(59940);
+static MEASURED: AtomicBool = AtomicBool::new(false);
 pub(crate) static REDRAW: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
 pub extern "C" fn ps5_winit_set_display(width: u32, height: u32, refresh_mhz: u32) {
     SIZE.store((width as u64) << 32 | height as u64, Ordering::SeqCst);
+    // what was measured (`ps5_winit_set_refresh`) stands: the driver may name a mode the display is not in
+    if !MEASURED.load(Ordering::SeqCst) {
+        REFRESH_MHZ.store(refresh_mhz as u64, Ordering::SeqCst);
+    }
+}
+/// The rate measured on the display itself; from then on it alone counts.
+#[no_mangle]
+pub extern "C" fn ps5_winit_set_refresh(refresh_mhz: u32) {
+    MEASURED.store(true, Ordering::SeqCst);
     REFRESH_MHZ.store(refresh_mhz as u64, Ordering::SeqCst);
 }
 pub(crate) fn size() -> PhysicalSize<u32> {

@@ -29,6 +29,7 @@
 int main(void);
 int __real_clock_gettime(clockid_t id, struct timespec *t);
 void __real_pthread_set_name_np(pthread_t t, const char *name);
+void ps5_stack_mine(void);
 uint64_t sceKernelGetTscFrequency(void);
 int sceKernelGetCurrentCpu(void);
 int32_t scePthreadGetaffinity(pthread_t t, uint64_t *mask);
@@ -156,6 +157,7 @@ static int priority(pthread_t t)
 void __wrap_pthread_set_name_np(pthread_t t, const char *name)
 {
     __real_pthread_set_name_np(t, name);
+    if (pthread_equal(t, pthread_self())) ps5_stack_mine();
     if (!g_ready || !name || !*name || !pthread_equal(t, pthread_self())) return;
     pthread_mutex_lock(&g_lock);
     int i = 0;

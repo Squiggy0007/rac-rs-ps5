@@ -20,6 +20,8 @@ extern "C" {
     fn ps5_audio_open(frames: u32, detail: *mut i32) -> i32;
     fn ps5_audio_output(port: i32, frames: *const i16) -> i32;
     fn ps5_audio_close(port: i32) -> i32;
+    fn pthread_self() -> *mut std::ffi::c_void;
+    fn scePthreadSetprio(thread: *mut std::ffi::c_void, priority: i32) -> i32;
 }
 
 pub struct Devices(bool);
@@ -153,6 +155,8 @@ impl DeviceTrait for Device {
         let thread = std::thread::Builder::new()
             .name("audio out".into())
             .spawn(move || {
+                // Before the game's threads (700): a block is 5.3 ms, and a late one is heard as a crackle.
+                unsafe { scePthreadSetprio(pthread_self(), 400) };
                 let samples = frames as usize * 2;
                 let mut mix = vec![0f32; samples];
                 let mut out = vec![0i16; samples];
@@ -160,7 +164,7 @@ impl DeviceTrait for Device {
                 while !state.stop.load(Ordering::SeqCst) {
                     if state.playing.load(Ordering::SeqCst) {
                         let info = OutputCallbackInfo {
-                            timestamp: OutputStreamTimestamp { callback: since(start, Duration::ZERO), playback: since(start, block) },
+                            timestamp: OutputStreamTimestamp { callback: since(start, Duration::ZERO), playback: since(start, 2 * block) },
                         };
                         // SAFETY: `mix` holds `samples` f32 values and outlives the call.
                         let mut data = unsafe { Data::from_parts(mix.as_mut_ptr().cast(), samples, SampleFormat::F32) };

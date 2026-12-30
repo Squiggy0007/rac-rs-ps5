@@ -30,6 +30,62 @@ fn protect(p: *mut u8, n: usize, prot: c_int) -> Result<(), String> {
     if r == 0 { Ok(()) } else { Err(format!("protection {prot} refused: 0x{r:08x}")) }
 }
 
+/// One region taken at the start, before anything else can use the memory up: the console gives an app 1 GB of the kind that code can
+/// run from, and Going Commando's own threads had taken it all by the time a level's vector programs were built.
+#[cfg(target_vendor = "sie")]
+mod pool {
+    use super::*;
+    use std::sync::Mutex;
+    unsafe extern "C" {
+        fn sceKernelAvailableFlexibleMemorySize(n: *mut usize) -> c_int;
+    }
+    const MB: usize = 1 << 20;
+    /// Left for the system's libraries.
+    const REST: usize = 256 * MB;
+    /// The end of the region is for vector programs alone: they are small, and a level without them is slow.
+    const SMALL: usize = 24 * MB;
+    struct Pool {
+        at: usize,
+        low: usize,
+        high: usize,
+    }
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+    pub fn free() -> usize {
+        let mut n = 0;
+        if unsafe { sceKernelAvailableFlexibleMemorySize(&mut n) } == 0 { n } else { 0 }
+    }
+    fn reserve() -> Pool {
+        let there = free();
+        let mut n = there.saturating_sub(REST).clamp(64 * MB, 768 * MB) / MB * MB;
+        loop {
+            let at = unsafe { mmap(std::ptr::null_mut(), n, RW, ANON, -1, 0) } as usize;
+            if at as isize != -1 {
+                eprintln!("jit: {} MB kept for built code ({} MB there, {} MB left)", n / MB, there / MB, free() / MB);
+                return Pool { at, low: 0, high: n };
+            }
+            n -= 32 * MB;
+            if n < 64 * MB {
+                eprintln!("jit: no memory kept for built code ({} MB there)", there / MB);
+                return Pool { at: 0, low: 0, high: 0 };
+            }
+        }
+    }
+    pub fn take(len: usize) -> Option<*mut u8> {
+        let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = p.get_or_insert_with(reserve);
+        if len <= MB && p.high >= p.low + len {
+            p.high -= len;
+            return Some((p.at + p.high) as *mut u8);
+        }
+        if p.high >= p.low + len + SMALL {
+            p.low += len;
+            return Some((p.at + p.low - len) as *mut u8);
+        }
+        None
+    }
+}
+
 /// Bytes every frame of built code takes below the return address: five pushes (rbp, rbx, r12, r13, r14).
 /// The unwind note below describes exactly the state after them.
 pub const PUSHES: usize = 5;
@@ -46,8 +102,14 @@ impl Code {
     /// Copies `code` into new memory, makes it executable and tells the unwinder about it. `place` runs on the writable copy first.
     pub fn new(code: &[u8], place: impl FnOnce(&mut [u8])) -> Result<Code, String> {
         let len = code.len().max(1).next_multiple_of(PAGE);
-        let at = unsafe { mmap(std::ptr::null_mut(), len, RW, ANON, -1, 0) } as *mut u8;
+        #[cfg(target_vendor = "sie")]
+        let kept = pool::take(len);
+        #[cfg(not(target_vendor = "sie"))]
+        let kept: Option<*mut u8> = None;
+        let at = kept.unwrap_or_else(|| unsafe { mmap(std::ptr::null_mut(), len, RW, ANON, -1, 0) } as *mut u8);
         if at as isize == -1 {
+            #[cfg(target_vendor = "sie")]
+            eprintln!("jit: no memory for code: {} MB left in all", pool::free() >> 20);
             return Err(format!("no memory for {len} bytes of code"));
         }
         let s = unsafe { std::slice::from_raw_parts_mut(at, len) };
@@ -55,7 +117,9 @@ impl Code {
         s[code.len()..].fill(0xcc);
         place(&mut s[..code.len()]);
         if let Err(e) = protect(at, len, RX) {
-            unsafe { munmap(at as _, len) };
+            if kept.is_none() {
+                unsafe { munmap(at as _, len) };
+            }
             return Err(e);
         }
         unwind_note(at, len);

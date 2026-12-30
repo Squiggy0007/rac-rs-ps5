@@ -36,6 +36,8 @@ struct Scratch {
     clip: u32,
     clip_new: u32,
     cond: u32,
+    /// where a computed jump goes
+    jump: u32,
     end: u32,
     left: u64,
     status: [u32; 256],
@@ -80,6 +82,8 @@ impl State {
 }
 
 const FMAX: usize = 4000;
+/// `State::taken` of a computed jump: the place is in `Scratch::jump`.
+const DYN: u16 = 0xffff;
 
 struct Gen<'a> {
     a: Asm,
@@ -90,6 +94,9 @@ struct Gen<'a> {
     todo: VecDeque<State>,
     out: Label,
     vec: i32,
+    /// The states behind computed jumps (their `pc` is 0), of all programs, and which micro memory each belongs to.
+    exits: &'a mut Vec<Exit>,
+    set: usize,
 }
 
 impl Gen<'_> {
@@ -193,7 +200,8 @@ impl Gen<'_> {
                 let (k, i) = QI[f as usize - 28];
                 (k, if i { T::I } else { T::Q })
             }
-            (46, _) | (_, 46) => {
+            // x means something only where f is 60 to 63 (MUL to vf11 has x 46 too)
+            (46, _) | (60..=63, 46) => {
                 // outer product: s.yzx * t.zxy, w = 0
                 for (r, y, sh) in [(fs, 0u8, 0b11_00_10_01u8), (ft, 1, 0b11_01_00_10)] {
                     self.ld(y, r);
@@ -344,6 +352,39 @@ impl Gen<'_> {
         self.a.sh(false, 4, AX, 4);
     }
 
+    /// xmm6's lanes of `dest` to VU memory at eax.
+    fn part(&mut self, dest: u32) {
+        if dest == 0 {
+            return;
+        }
+        self.a.sse_x(0, 0x10, 5, R12, AX);
+        self.a.sse4_r(0x3a, 0x0c, 5, 6);
+        self.a.u8((dest >> 3 & 1 | dest >> 1 & 2 | dest << 1 & 4 | dest << 3 & 8) as u8);
+        self.a.sse_x(0, 0x11, 5, R12, AX);
+    }
+    /// A 16-bit value from VU memory at eax, from the first lane of `dest`.
+    fn int(&mut self, it: usize, dest: u32) {
+        let l = (0..4).find(|l| dest & (8 >> l) != 0).unwrap_or(0);
+        if l != 0 {
+            self.a.ri(false, 0, AX, 4 * l);
+        }
+        self.a.rx(false, true, 0xb7, AX, R12, AX);
+        self.set_vi(it, AX);
+    }
+    /// VI `it` to VU memory at eax, to every lane of `dest`.
+    fn int_out(&mut self, it: usize, dest: u32) {
+        self.a.ld32(CX, BP, vi(it));
+        self.a.ri(false, 4, CX, 0xffff);
+        for l in 0..4 {
+            if dest & (8 >> l) != 0 {
+                self.a.rx(false, false, 0x89, CX, R12, AX);
+            }
+            if l < 3 {
+                self.a.ri(false, 0, AX, 4);
+            }
+        }
+    }
+
     /// A lower op that is not a branch. xmm0 is kept.
     fn lower(&mut self, op: u32) {
         let dest = op >> 21 & 15;
@@ -366,6 +407,80 @@ impl Gen<'_> {
                 self.ld(6, is);
                 self.a.sse_x(0, 0x11, 6, R12, AX);
             }
+            (0x01, _) => {
+                self.qaddr(it, imm11 as u32);
+                self.ld(6, is);
+                self.part(dest);
+            }
+            (0x04, _) => {
+                self.qaddr(is, imm11 as u32);
+                self.int(it, dest);
+            }
+            (0x05, _) => {
+                self.qaddr(is, imm11 as u32);
+                self.int_out(it, dest);
+            }
+            (o @ 0x10..=0x13, _) => {
+                let im = (op & 0xff_ffff) as i32;
+                if o == 0x11 {
+                    self.a.st32_i(BP, vi(18), im as u32);
+                    return;
+                }
+                self.a.ld32(AX, BP, vi(18));
+                match o {
+                    0x12 => self.a.ri(false, 4, AX, im),
+                    0x13 => {
+                        self.a.ri(false, 1, AX, im);
+                        self.a.ri(false, 4, AX, 0xff_ffff);
+                        self.a.ri(false, 7, AX, 0xff_ffff);
+                    }
+                    _ => {
+                        self.a.ri(false, 4, AX, 0xff_ffff);
+                        self.a.ri(false, 7, AX, im);
+                    }
+                }
+                self.a.setcc_ax(if o == 0x12 { NE } else { E });
+                self.a.st32(AX, BP, vi(1));
+            }
+            (o @ 0x14..=0x17, _) => {
+                let im = (op >> 10 & 0x800 | op & 0x7ff) as i32;
+                self.a.ld32(AX, BP, vi(16));
+                if o == 0x15 {
+                    self.a.ri(false, 4, AX, 0x3f);
+                    self.a.ri(false, 1, AX, im & 0xfc0);
+                    self.a.st32(AX, BP, vi(16));
+                    return;
+                }
+                if o == 0x17 {
+                    self.a.ri(false, 1, AX, im);
+                }
+                self.a.ri(false, 4, AX, if o == 0x16 { im } else { 0xfff });
+                if o != 0x16 {
+                    self.a.ri(false, 7, AX, if o == 0x14 { im } else { 0xfff });
+                    self.a.setcc_ax(E);
+                }
+                self.set_vi(it, AX);
+            }
+            (o @ (0x18 | 0x1a | 0x1b), _) => {
+                self.a.ld32(AX, BP, vi(is));
+                self.a.ri(false, 4, AX, 0xffff);
+                self.a.ld32(CX, BP, vi(17));
+                match o {
+                    0x18 => {
+                        self.a.ri(false, 4, CX, 0xffff);
+                        self.a.rr(false, 0x39, AX, CX);
+                        self.a.setcc_ax(E);
+                    }
+                    0x1a => self.a.rr(false, 0x21, AX, CX),
+                    _ => self.a.rr(false, 0x09, AX, CX),
+                }
+                self.set_vi(it, AX);
+            }
+            (0x1c, _) => {
+                self.a.ld32(AX, BP, vi(18));
+                self.a.ri(false, 4, AX, 0xfff);
+                self.set_vi(it, AX);
+            }
             (o @ (8 | 9), _) => {
                 let im = (op >> 10 & 0x7800 | op & 0x7ff) as i32;
                 self.a.ld32(AX, BP, vi(is));
@@ -382,7 +497,7 @@ impl Gen<'_> {
                 self.a.ri(false, 0, AX, ((op >> 6 & 31) as i32) << 27 >> 27);
                 self.set_vi(it, AX);
             }
-            (0x40, 0x3c..=0x3f) if matches!(x, 0x30 | 0x31 | 0x34 | 0x36 | 0x3b | 0x3c) || matches!(x, 0x35 | 0x37) && dest == 15 => match x {
+            (0x40, 0x3c..=0x3f) if matches!(x, 0x30 | 0x31 | 0x34..=0x37 | 0x3b..=0x3f) => match x {
                 0x30 | 0x31 => {
                     self.ld(6, is);
                     if x == 0x31 {
@@ -408,7 +523,11 @@ impl Gen<'_> {
                         step(self, it, -1);
                     }
                     self.qaddr(it, 0);
-                    self.a.sse_x(0, 0x11, 6, R12, AX);
+                    if dest == 15 {
+                        self.a.sse_x(0, 0x11, 6, R12, AX);
+                    } else {
+                        self.part(dest);
+                    }
                     if x == 0x35 {
                         step(self, it, 1);
                     }
@@ -417,6 +536,21 @@ impl Gen<'_> {
                     self.a.ld32(AX, BP, vf(is) + 4 * (op >> 21 & 3) as i32);
                     self.a.ri(false, 4, AX, 0xffff);
                     self.set_vi(it, AX);
+                }
+                0x3d => {
+                    self.a.b.extend_from_slice(&[0x0f, 0xbf, 0x85]); // movsx eax, word [rbp + d32]
+                    self.a.u32(vi(is) as u32);
+                    self.a.sse_r(0x66, 0x6e, 6, AX);
+                    self.a.sse_ri(0x66, 0x70, 6, 6, 0);
+                    self.store(6, it, dest);
+                }
+                0x3e => {
+                    self.qaddr(is, 0);
+                    self.int(it, dest);
+                }
+                0x3f => {
+                    self.qaddr(is, 0);
+                    self.int_out(it, dest);
                 }
                 _ => {}
             },
@@ -477,6 +611,25 @@ impl Gen<'_> {
         let mut l = std::mem::take(&mut self.out);
         self.a.jmp(&mut l);
         self.out = l;
+    }
+    /// Behind a computed jump: `run` goes on where it leads.
+    fn leave(&mut self, mut s: State) -> Result<(), String> {
+        s.pc = 0;
+        let id = match self.exits.iter().position(|e| e.set == self.set && e.state == s) {
+            Some(i) => i,
+            None => {
+                self.exits.push(Exit { set: self.set, state: s, starts: Box::new([const { None }; 512]) });
+                self.exits.len() - 1
+            }
+        };
+        if id > 0xffff {
+            return Err("too many computed jumps".into());
+        }
+        self.a.st32_i(BX, sc!(end), 3 | (id as u32) << 16);
+        let mut l = std::mem::take(&mut self.out);
+        self.a.jmp(&mut l);
+        self.out = l;
+        Ok(())
     }
     fn land_q(&mut self) {
         self.a.ld32(AX, BX, sc!(q));
@@ -557,7 +710,20 @@ impl Gen<'_> {
                     self.set_vi(it, AX);
                     branch = Some((t, false));
                 }
-                0x24 | 0x25 => return Err("computed jump".into()),
+                0x24 | 0x25 => {
+                    if s.taken == Some(DYN) {
+                        return Err("computed jump behind a computed jump".into());
+                    }
+                    self.a.ld32(AX, BP, vi(is));
+                    self.a.ri(false, 4, AX, 0x1ff);
+                    self.a.sh(false, 4, AX, 3);
+                    self.a.st32(AX, BX, sc!(jump));
+                    if o == 0x25 {
+                        self.a.mov_i(AX, ((pc + 16) / 8) as u64);
+                        self.set_vi(it, AX);
+                    }
+                    branch = Some((DYN, false));
+                }
                 0x28 | 0x29 | 0x2c..=0x2f => {
                     // cmp of the low halves, signed
                     self.a.b.extend_from_slice(&[0x0f, 0xbf]);
@@ -661,8 +827,12 @@ impl Gen<'_> {
             return Ok(());
         }
         s.end = hi & 0x4000_0000 != 0;
-        let next = s.taken.take().unwrap_or((pc as u16 + 8) & 0xff8) & 0xff8;
-        if (next as usize) <= pc {
+        let next = s.taken.take().unwrap_or((pc as u16 + 8) & 0xff8);
+        if next == DYN && branch.is_some() {
+            return Err("branch behind a computed jump".into());
+        }
+        let next = if next == DYN { DYN } else { next & 0xff8 };
+        if next == DYN || (next as usize) <= pc {
             // a loop: never for ever
             // dec qword [rbx + left]
             self.a.b.extend_from_slice(&[0x48, 0xff, 0x8b]);
@@ -670,6 +840,9 @@ impl Gen<'_> {
             let mut l = std::mem::take(&mut self.out);
             self.a.jcc(E, &mut l);
             self.out = l;
+        }
+        if next == DYN {
+            return self.leave(s);
         }
         s.pc = next;
         if let Some((t, cond)) = branch {
@@ -697,8 +870,8 @@ impl Gen<'_> {
     }
 }
 
-/// The code for a program from one start address; `m`: micro memory.
-fn build(c: &Cpu, pc: usize, scratch: *const Scratch) -> Result<fn(&mut Core), String> {
+/// The code from one state on (at the start of a run: `State::new`); `m`: micro memory.
+fn build(c: &Cpu, from: State, set: usize, exits: &mut Vec<Exit>, scratch: *const Scratch) -> Result<fn(&mut Core), String> {
     let mut g = Gen {
         a: Asm::default(),
         c,
@@ -708,13 +881,15 @@ fn build(c: &Cpu, pc: usize, scratch: *const Scratch) -> Result<fn(&mut Core), S
         todo: VecDeque::new(),
         out: Label::default(),
         vec: crate::translate::vec_ptr(),
+        exits,
+        set,
     };
     prologue(&mut g.a);
     g.a.lea64(BP, DI, BIAS);
     g.a.mov_i(BX, scratch as u64);
     g.a.ld64(R12, BP, at!(mem) + offset_of!(ee_core::mem::Mem, vu0d) as i32 + g.vec);
     g.consts();
-    g.node(State::new(pc));
+    g.node(from);
     while let Some(s) = g.todo.pop_front() {
         g.build(s)?;
         if g.labels.len() > FMAX {
@@ -729,8 +904,43 @@ fn build(c: &Cpu, pc: usize, scratch: *const Scratch) -> Result<fn(&mut Core), S
     Ok(unsafe { std::mem::transmute::<*mut u8, fn(&mut Core)>(code.at) })
 }
 
-/// A program by its start address / 8: not met yet, or its code (None: the interpreter runs it).
-type Starts = [Option<Option<fn(&mut Core)>>; 512];
+/// The wait loop at `pc` that a program is parked at, `head: IBEQ / IBNE is, it, out; NOP; B head; NOP` or a lone IBEQ / IBNE to
+/// itself: the registers, and whether it goes on waiting while they are equal.
+fn waits(c: &Cpu, pc: usize) -> Option<(u8, u8, bool)> {
+    let rd = |a: usize| u32::from_le_bytes(c.mem.vu0m[a & 0xff8..][..4].try_into().unwrap());
+    let op = rd(pc);
+    let to = |a: usize, op: u32| (a as i64 + 8 + ((((op & 0x7ff) as i32) << 21 >> 21) as i64) * 8) as usize & 0xff8;
+    let eq = match op >> 25 {
+        0x28 => true,
+        0x29 => false,
+        _ => return None,
+    };
+    if pc + 32 > c.mem.vu0m.len() || rd(pc + 8) != 0x8000_033c {
+        return None;
+    }
+    let r = ((op >> 11 & 31) as u8, (op >> 16 & 31) as u8);
+    if to(pc, op) == pc {
+        return c.vu0_is_spin(pc, pc).then_some((r.0, r.1, eq));
+    }
+    let b = rd(pc + 16);
+    (b >> 25 == 0x20 && to(pc + 16, b) == pc && c.vu0_is_spin(pc, pc + 16)).then_some((r.0, r.1, !eq))
+}
+
+/// What runs from one place on. `f` None: the interpreter does. `wait`: `waits`.
+#[derive(Clone, Copy)]
+struct Entry {
+    f: Option<fn(&mut Core)>,
+    wait: Option<(u8, u8, bool)>,
+}
+/// By address / 8; None: not met yet.
+type Starts = [Option<Entry>; 512];
+
+/// A state behind a computed jump and what was built from it on, by where the jump went.
+struct Exit {
+    set: usize,
+    state: State,
+    starts: Box<Starts>,
+}
 
 /// What one `Cpu`'s thread has built. A game resumes its programs some ten thousand times a field, so finding one is a look into a table.
 struct Programs {
@@ -738,10 +948,53 @@ struct Programs {
     /// by hash of micro memory
     known: HashMap<u64, usize>,
     sets: Vec<Box<Starts>>,
+    exits: Vec<Exit>,
     /// micro memory's generation and place, and which set that is
     now: (u32, usize),
     hash: u64,
     set: usize,
+    /// Places left to the interpreter only because there was no memory for their code: (exit or MAX, set, slot), tried again now and then.
+    refused: Vec<(usize, usize, usize)>,
+    missed: u32,
+    said: u32,
+}
+
+impl Programs {
+    /// The code for `slot`, behind exit `via` or (MAX) from the start of a run.
+    #[cold]
+    fn make(&mut self, c: &Cpu, via: usize, slot: usize) -> Entry {
+        let t = std::time::Instant::now();
+        let mut from = if via == usize::MAX { State::new(0) } else { self.exits[via].state.clone() };
+        from.pc = (slot * 8) as u16;
+        let set = self.set;
+        let r = build(c, from, set, &mut self.exits, &*self.scratch);
+        self.said += 1;
+        if self.said <= 200 {
+            let how = if via == usize::MAX { "" } else { " (computed jump)" };
+            match &r {
+                Ok(_) => eprintln!("jit: vector program {:016x} at {:03x}{how}: built in {} us", self.hash, slot * 8, t.elapsed().as_micros()),
+                Err(e) => eprintln!("jit: vector program {:016x} at {:03x}{how}: left to the interpreter ({e})", self.hash, slot * 8),
+            }
+        }
+        // code memory's own errors (mem.rs)
+        if r.as_ref().is_err_and(|e| e.contains("memory") || e.contains("refused")) {
+            self.refused.push((via, set, slot));
+        }
+        let e = Entry { f: r.ok(), wait: if via == usize::MAX { waits(c, slot * 8) } else { None } };
+        if via == usize::MAX { self.sets[set][slot] = Some(e) } else { self.exits[via].starts[slot] = Some(e) }
+        e
+    }
+    /// A run went to the interpreter: what had no memory is tried again every few thousand times.
+    #[cold]
+    fn miss(&mut self) {
+        self.missed += 1;
+        if self.missed >= 20_000 {
+            self.missed = 0;
+            for (via, set, slot) in std::mem::take(&mut self.refused) {
+                if via == usize::MAX { self.sets[set][slot] = None } else { self.exits[via].starts[slot] = None }
+            }
+        }
+    }
 }
 
 fn scratch() -> Box<Scratch> {
@@ -760,6 +1013,7 @@ fn scratch() -> Box<Scratch> {
         clip: 0,
         clip_new: 0,
         cond: 0,
+        jump: 0,
         end: 0,
         left: 0,
         status: [0; 256],
@@ -781,7 +1035,7 @@ fn programs(at: usize) -> *mut Programs {
     if let Some(p) = all.iter().find(|a| a.0 == at) {
         return p.1 as *mut Programs;
     }
-    let p = Box::into_raw(Box::new(Programs { scratch: scratch(), known: HashMap::new(), sets: Vec::new(), now: (0, at), hash: 0, set: usize::MAX }));
+    let p = Box::into_raw(Box::new(Programs { scratch: scratch(), known: HashMap::new(), sets: Vec::new(), exits: Vec::new(), now: (0, at), hash: 0, set: usize::MAX, refused: Vec::new(), missed: 0, said: 0 }));
     all.push((at, p as usize));
     p
 }
@@ -810,37 +1064,64 @@ pub fn run(c: &mut Cpu, pc: usize) -> Option<Result<u64, String>> {
             (p.now.0, p.hash) = (c.mem.vu0m_gen, h);
         }
         let slot = pc >> 3 & 511;
-        let f = match p.sets[p.set][slot] {
-            Some(f) => f,
-            None => {
-                let t = std::time::Instant::now();
-                let r = build(c, pc, &*p.scratch);
-                match &r {
-                    Ok(_) => eprintln!("jit: vector program {:016x} at {pc:03x}: built in {} us", p.hash, t.elapsed().as_micros()),
-                    Err(e) => eprintln!("jit: vector program {:016x} at {pc:03x}: left to the interpreter ({e})", p.hash),
-                }
-                let r = r.ok();
-                p.sets[p.set][slot] = Some(r);
-                r
-            }
-        }?;
-        let s = &mut *p.scratch;
-        (s.end, s.left, s.clip) = (0, 5_000_000, c.vi[18]);
-        {
-            let _chop = ee_core::fpu::ChopGuard::new();
-            f(c.core_mut());
+        let e = match p.sets[p.set][slot] {
+            Some(e) => e,
+            None => p.make(c, usize::MAX, slot),
+        };
+        // parked at a loop whose condition still holds: it waits on, nothing else changes
+        if let Some((a, b, eq)) = e.wait && (c.vi[a as usize] as u16 == c.vi[b as usize] as u16) == eq {
+            c.vu0_stats[1] += 1;
+            c.vi[29] = 1 | (pc as u32) << 16;
+            return Some(Ok(0));
         }
-        // the code changed it behind the compiler's back
-        let end = unsafe { std::ptr::read_volatile(&s.end) };
-        Some(match end {
-            0 => Err(format!("VU0 microprogram ran without ending or waiting (from {pc:04x})")),
-            1 => Ok(0),
-            e => {
-                c.vu0_stats[1] += 1;
-                c.vi[29] = 1 | (e >> 16) << 16;
-                Ok(0)
-            }
-        })
+        let Some(mut f) = e.f else {
+            p.miss();
+            return None;
+        };
+        {
+            let s = &mut *p.scratch;
+            (s.end, s.left, s.clip) = (0, 5_000_000, c.vi[18]);
+        }
+        let _chop = ee_core::fpu::ChopGuard::new();
+        loop {
+            f(c.core_mut());
+            // the code changed them behind the compiler's back
+            let s = &raw const *p.scratch;
+            let end = unsafe { (&raw const (*s).end).read_volatile() };
+            return Some(match end & 0xffff {
+                0 => Err(format!("VU0 microprogram ran without ending or waiting (from {pc:04x})")),
+                1 => Ok(0),
+                2 => {
+                    c.vu0_stats[1] += 1;
+                    c.vi[29] = 1 | (end >> 16) << 16;
+                    Ok(0)
+                }
+                _ => {
+                    let via = (end >> 16) as usize;
+                    let slot = unsafe { (&raw const (*s).jump).read_volatile() } as usize >> 3 & 511;
+                    p.scratch.end = 0;
+                    let e = match p.exits[via].starts[slot] {
+                        Some(e) => e,
+                        None => p.make(c, via, slot),
+                    };
+                    if let Some(g) = e.f {
+                        f = g;
+                        continue;
+                    }
+                    p.miss();
+                    // the interpreter takes over with what is on its way
+                    let (st, s) = (&p.exits[via].state, unsafe { std::ptr::read_volatile(&raw const *p.scratch) });
+                    let from = ee_oracle::vu::Flight {
+                        ready: st.ready,
+                        q: st.q.map(|q| (q, s.q)),
+                        flags: st.fl.iter().map(|&(n, clip, k)| (n, clip, s.flight[k as usize])).collect(),
+                        clip: s.clip,
+                        end: st.end,
+                    };
+                    c.vu0_exec_interp_from(slot * 8, Some(&from))
+                }
+            });
+        }
     }
 }
 
