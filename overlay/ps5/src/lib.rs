@@ -9,7 +9,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const DATA: &str = "/data/rac-ps5";
+#[cfg(not(feature = "game2"))]
+mod game {
+	/// Settings, saves, mods and logs of this game.
+	pub const DATA: &str = "/data/rac-ps5";
+	pub const NAME: &str = "Ratchet & Clank (2002)";
+	/// The disc image's size: US v1.00.
+	pub const DISC: u64 = 4_214_095_872;
+	pub use ee_jit::disc::start as compile;
+	pub use rac_game::{main, set_register};
+}
+#[cfg(feature = "game2")]
+mod game {
+	pub const DATA: &str = "/data/rac-ps5/rac2";
+	pub const NAME: &str = "Going Commando";
+	/// US v2.00.
+	pub const DISC: u64 = 3_824_615_424;
+	pub use ee_jit::disc2::start as compile;
+	pub use rac2::{main, set_register};
+}
+use game::DATA;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -110,15 +129,14 @@ fn find_iso() -> Result<PathBuf, String> {
 	if let Some(p) = std::env::var_os("ORACLE_ISO").map(PathBuf::from).filter(|p| p.is_file()) {
 		return Ok(p);
 	}
-	const US: u64 = 4_214_095_872;
 	let mut seen = String::new();
-	for dir in [DATA, "/data/rac-ps5/iso", "/data/openrac/iso", "/data/openrac"] {
+	for dir in [DATA, "/data/rac-ps5", "/data/rac-ps5/iso", "/data/openrac/iso", "/data/openrac"] {
 		let mut v: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
 			.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("iso"))).collect();
 		v.sort();
 		for p in v {
 			let n = std::fs::metadata(&p).map_or(0, |m| m.len());
-			if n == US {
+			if n == game::DISC {
 				return Ok(p);
 			}
 			seen += &format!("{} ({n} bytes); ", p.display());
@@ -133,7 +151,7 @@ fn build_code() {
 		return;
 	}
 	if let Ok(iso) = std::env::var("ORACLE_ISO") {
-		ee_jit::disc::start(&iso);
+		game::compile(&iso);
 	}
 }
 
@@ -168,7 +186,7 @@ fn start() -> c_int {
 		Ok(p) => p,
 		Err(seen) => {
 			step(&format!("disc images seen: {seen}"));
-			notify("No US Ratchet & Clank (2002) disc image found. Install it in OpenRAC, or copy the .iso to /data/rac-ps5");
+			notify(&format!("No US disc image of {} found. Copy the .iso to /data/rac-ps5/iso", game::NAME));
 			return 1;
 		}
 	};
@@ -179,6 +197,8 @@ fn start() -> c_int {
 	let iso = iso.to_string_lossy().into_owned();
 	step(&format!("disc image: {iso} ({} bytes)", std::fs::metadata(&iso).map_or(0, |m| m.len())));
 	set("ORACLE_ISO", &iso);
+	#[cfg(feature = "game2")]
+	set("RAC2_ISO", &iso);
 	set("ORACLE_STUBS", "/app0/stubs.txt");
 	set("RAC_PLAYER_DIR", &player.to_string_lossy());
 	set("RAC_MODS_DIR", &mods.to_string_lossy());
@@ -195,8 +215,8 @@ fn start() -> c_int {
 	// stood still until the GPU was done with that frame. It takes the HUD of one field ago (17 ms), which is ready.
 	set("RAC_RETAIL_OV_DELAY", "1");
 	set("RAC_PERF_LOG", "1");
-	// where the time goes, into stderr.txt: the GPU by pass every 300 frames, the CPU every second
-	set("RAC_GPU_PASSES", "300");
+	// where the time goes, into stderr.txt: the CPU every second
+	// (not the GPU: RAC_GPU_PASSES=300 in env.txt; its read-back stood in the main thread's way for 5 ms a frame)
 	set("RAC_GPU_LAPS", "0");
 	set("RAC_FRAME_PROFILE", "1");
 	set("RAC_PS5_ARGS", &["view", &iso, "0", "--retail-cold", "--modern-cam"].join("\u{1f}"));
@@ -214,8 +234,8 @@ fn start() -> c_int {
 	step(if caught.is_some_and(|v| *v == 42) { "unwinding: works" } else { "unwinding: BROKEN" });
 	start_pad();
 	step("controller thread started; the game takes over (see stderr.txt)");
-	rac_game::set_register(build_code);
+	game::set_register(build_code);
 	// The outcome is in the game's log; ExitCode has no public number.
-	let _ = rac_game::main();
+	let _ = game::main();
 	0
 }

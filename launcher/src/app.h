@@ -50,6 +50,7 @@ private:
     void play();
     void remove_game(bool with_disc);
     void more();
+    void texture_packs();
     void ask(std::string title, std::string text, std::vector<Button> buttons, bool list = false);
     void toast(std::string text, bool bad = false);
     void look_for_update(bool asked);  // on a thread; asked: the player did, and is told either way

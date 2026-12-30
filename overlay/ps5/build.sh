@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Builds rac-rs as a program for the PS5: build/rac1.bin. SPDX-License-Identifier: GPL-3.0-or-later
+# Builds a game of rac-rs as a program for the PS5: build.sh [rac1|rac2] makes build/rac1.bin or rac2.bin. SPDX-License-Identifier: GPL-3.0-or-later
 # Shortened from RUFFLE5's build-title.sh (github.com/TheUnwelcomed/RUFFLE5); the link, checks and signing are its own.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
 log() { echo "==> $*"; }; ok() { echo "   ok $*"; }; die() { echo "error: $*" >&2; exit 1; }
 need() { [[ -e "$1" ]] || die "$2"; }
+GAME="${1:-rac1}"; case "$GAME" in rac1) FEATURE=game1; DATA_DIR=/data/rac-ps5 ;; rac2) FEATURE=game2; DATA_DIR=/data/rac-ps5/rac2 ;; *) die "no such game: $GAME" ;; esac
 KITROOT="${RUFFLE5_DIR:?path of a RUFFLE5 checkout}"; VK="${PS5_VULKAN_DIR:?path of PS5_Vulkan}"; JOBS="${JOBS:-2}"
 export LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-18)}"; LLVM_BIN="$("$LLVM_CONFIG" --bindir)"; export PATH="$LLVM_BIN:$PATH"
 RADV_ARCHIVE="$VK/.deps/native/radv-release/lib/libvulkan_radeon.ps5.a"; need "$RADV_ARCHIVE" "build the driver first"
@@ -24,7 +25,7 @@ STDFS="$(rustc --print sysroot)/lib/rustlib/src/rust/library/std/src/sys/fs/unix
 sed -i 's/d_ino: (\*entry_ptr)\.d_fileno,/d_ino: (*entry_ptr).d_fileno as u64,/' "$STDFS"   # FreeBSD 11 directory entries
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/../build-ps5}" RUSTFLAGS_EXTRA=
 capture() { printf '%s\n' "$@" > "$LINK_ARGS_OUT"; "$LLD" "$@"; }
-log "Rust"; (cd .. && cargo build --release -j "$JOBS" -p rac-ps5)
+log "Rust"; (cd .. && cargo build --release -j "$JOBS" -p rac-ps5 --no-default-features --features "$FEATURE")
 RUST_A="$CARGO_TARGET_DIR/x86_64-sie-ps5/release/librac_ps5.a"; need "$RUST_A" "no Rust library"
 "$TCC" -O2 -Wall -DPS5_TITLE "${TFLAGS[@]}" -c "$M1/shim/ps5_shim.c" -o "$BUILD/obj/ps5_shim_title.o"
 "$TCC" -O2 -Wall "${TFLAGS[@]}" -c "$M1/shim/execinfo_stub.c" -o "$BUILD/obj/execinfo_stub.o"
@@ -34,7 +35,7 @@ RUST_A="$CARGO_TARGET_DIR/x86_64-sie-ps5/release/librac_ps5.a"; need "$RUST_A" "
 FFX="${PS5_FFX_LIB:?path of libffx.a}"; need "$FFX" "run fsr/build.sh ps5 first"
 RUST_LIBS=("$RUST_A" "$BUILD/obj/libps5shim_title.a" "$FFX")
 log "compiling the shell and the native-app runtime"
-"$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -DPORT_BUILD="\"${PORT_BUILD:-?}\"" -c "$HERE/shell/main.c" -o "$BUILD/obj/main.o"
+"$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -DPORT_BUILD="\"${PORT_BUILD:-?}\"" -DDATA_DIR="\"$DATA_DIR\"" -c "$HERE/shell/main.c" -o "$BUILD/obj/main.o"
 "$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -c "$HERE/shell/pad.c" -o "$BUILD/obj/pad.o"
 "$TCC" -std=gnu11 -O2 -Wall "${TFLAGS[@]}" -c "$HERE/shell/libc_fixes.c" -o "$BUILD/obj/libc_fixes.o"
 # USB keyboard + mouse (src/hid.rs) and the import lookup src/cpu.rs uses; imports libSceSysmodule only
@@ -50,8 +51,9 @@ VKNATIVE="$VK/tooling/native"; [[ -f "$VKNATIVE/app_crt.cpp" ]] || VKNATIVE="$NA
 RUNTIME_OBJS=("$BUILD/obj/malloc_shim.o" "$BUILD/obj/app_crt.o" "$BUILD/obj/app_cpp_runtime.o"
               "$BUILD/obj/libc_ext.o" "$BUILD/obj/evo_dns.o")
 # (evo_dns.c's log, evo_boot_log, is shell/main.c's since V10: into ruffle.log, not the kit's boot.log)
-"$TCC" -std=gnu11 -O2 -Wall -mavx2 "${TFLAGS[@]}" -c "$HERE/shell/speed.c" -o "$BUILD/obj/speed.o"
-OBJS=("$BUILD/obj/main.o" "$BUILD/obj/speed.o" "$BUILD/obj/pad.o" "$BUILD/obj/libc_fixes.o")
+"$TCC" -std=gnu11 -O2 -Wall -mavx2 "${TFLAGS[@]}" -DDATA_DIR="\"$DATA_DIR\"" -c "$HERE/shell/speed.c" -o "$BUILD/obj/speed.o"
+"$TCC" -std=gnu11 -O2 -Wall -Wno-incompatible-library-redeclaration -mavx2 -fno-builtin "${TFLAGS[@]}" -c "$HERE/shell/mem.c" -o "$BUILD/obj/mem.o"
+OBJS=("$BUILD/obj/mem.o" "$BUILD/obj/main.o" "$BUILD/obj/speed.o" "$BUILD/obj/pad.o" "$BUILD/obj/libc_fixes.o")
 
 # --- 4. the RADV link recipe (PS5_Vulkan tools/radv-link.sh) ----------------------------------------
 export PS5_CLANG="$LLVM_BIN/clang"        # for Clang's builtins archive (__emutls_get_address)
@@ -219,5 +221,5 @@ fi
 python3 tools/scrub-paths.py --prefix "$HOME" --prefix "$HERE" "$BUILD/llvm-pie.elf" || true
 CONV_STUB_ARGS=(); for so in "${PRX_STUB_SOS[@]}"; do CONV_STUB_ARGS+=(--stub "$so"); done
 "$TOOL" link --in "$BUILD/llvm-pie.elf" --out "$BUILD/eboot.elf" --stub-dir "$STUBDIR" "${CONV_STUB_ARGS[@]}" --module-sdk "$MODULE_SDK" --companion-sdk "$COMPANION_SDK" --file-name eboot.elf
-"$TOOL" self --sign --in "$BUILD/eboot.elf" --out "$BUILD/rac1.bin" --magic "$FSELF_MAGIC"
-"$TOOL" self --inspect --file "$BUILD/rac1.bin"
+"$TOOL" self --sign --in "$BUILD/eboot.elf" --out "$BUILD/$GAME.bin" --magic "$FSELF_MAGIC"
+"$TOOL" self --inspect --file "$BUILD/$GAME.bin"

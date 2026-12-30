@@ -2,6 +2,7 @@
 pub mod asm;
 pub mod translate;
 pub mod disc;
+pub mod disc2;
 pub mod mem;
 pub mod probe;
 pub mod scan;

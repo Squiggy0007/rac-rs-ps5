@@ -1,5 +1,5 @@
 //! Compares built code with the interpreter, block by block, from random states. SPDX-License-Identifier: GPL-3.0-or-later
-//! usage: ORACLE_ISO=... jitcheck LEVEL [ROUNDS]
+//! usage: ORACLE_ISO=... jitcheck LEVEL [ROUNDS] (19: the menus; Going Commando: its levels, 27 the menus, 28 the menus found by the scan)
 use ee_core::cpu::Cpu as Core;
 use ee_oracle::cpu::Cpu;
 use std::collections::BTreeMap;
@@ -102,14 +102,33 @@ fn random(g: &mut Rng, iso: &State, pc: u32) -> State {
     s
 }
 
+/// The code image of a level of the disc's game, and the end of its code.
+fn image(iso: &str, level: u32) -> (Vec<u8>, u32) {
+    if ee_oracle::ver::rc2() {
+        return ee_jit::disc2::image(iso, level.min(27)).unwrap();
+    }
+    (if level < 19 { ee_jit::disc::image(iso, level) } else { ee_jit::disc::boot_image(iso, "SCUS_971.99") }.unwrap(), 0x40_0000)
+}
+fn functions(ram: &[u8], level: u32, hi: u32) -> ee_jit::translate::Image<'_> {
+    if !ee_oracle::ver::rc2() {
+        return ee_jit::disc::usa(ram, level);
+    }
+    let mut im = ee_jit::disc2::usa(ram, level.min(27), hi);
+    if level == 28 {
+        im.fns = ee_jit::disc2::front_copy(ram);
+    }
+    im
+}
+
 /// Whole functions with the functions they call.
 fn calls(level: u32, rounds: usize) {
     let iso = std::env::var("ORACLE_ISO").unwrap();
     unsafe { std::env::set_var("ORACLE_HAND", "0") };
     let mut m = ee_oracle::Machine::cold(&iso, "stubs-none").unwrap();
-    let ram = if level < 19 { ee_jit::disc::image(&iso, level).unwrap() } else { ee_jit::disc::boot_image(&iso).unwrap() };
-    let mut im = ee_jit::disc::usa(&ram, level);
-    if level == 19 {
+    let (ram, end) = image(&iso, level);
+    let rc2 = ee_oracle::ver::rc2();
+    let mut im = functions(&ram, level, end);
+    if level == 19 && !rc2 {
         let mut f = ee_jit::disc::front_functions(&ram, 0x15_ef00, 0x40_0000);
         im.fns.append(&mut f);
         im.fns.sort();
@@ -149,7 +168,7 @@ fn calls(level: u32, rounds: usize) {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for _ in 0..30000 {
                     let w = u32::from_le_bytes(c.mem.ram[(c.pc & 0x1ff_fffc) as usize..][..4].try_into().unwrap());
-                    if c.stop.is_some() || !(0x10_0000..0x40_0000).contains(&c.pc) || w >> 26 == 0 && matches!(w & 63, 12 | 13) || w >> 26 == 16 || c.pc == im.vblank_wait {
+                    if c.stop.is_some() || !(0x10_0000..end).contains(&c.pc) || w >> 26 == 0 && matches!(w & 63, 12 | 13) || w >> 26 == 16 || c.pc == im.vblank_wait {
                         return false;
                     }
                     c.step();
@@ -160,7 +179,7 @@ fn calls(level: u32, rounds: usize) {
                 false
             }));
             let i = save(c);
-            let changed = c.mem.ram[0x10_0000..0x40_0000] != ram[0x10_0000..0x40_0000];
+            let changed = c.mem.ram[0x10_0000..end as usize] != ram[0x10_0000..end as usize];
             let ok = matches!(r, Ok(true)) && !changed;
             if !ok {
                 skipped += 1;
@@ -204,10 +223,11 @@ fn main() {
     let every: usize = a.get(3).map_or(1, |x| x.parse().unwrap());
     let iso = std::env::var("ORACLE_ISO").unwrap();
     let mut m = ee_oracle::Machine::cold(&iso, "stubs-none").unwrap();
-    let ram = if level < 19 { ee_jit::disc::image(&iso, level).unwrap() } else { ee_jit::disc::boot_image(&iso).unwrap() };
+    let (ram, end) = image(&iso, level);
+    let rc2 = ee_oracle::ver::rc2();
     let t = std::time::Instant::now();
-    let mut im = ee_jit::disc::usa(&ram, level);
-    if level == 19 {
+    let mut im = functions(&ram, level, end);
+    if level == 19 && !rc2 {
         im.fns = ee_jit::disc::front_functions(&ram, 0x15_ef00, 0x40_0000);
     }
     let sets = ee_jit::translate::compile(&im, 12000, true).unwrap();
@@ -229,7 +249,9 @@ fn main() {
     for _ in 0..rounds {
         for (k, (f, l)) in sets.iter().flat_map(|s| s.iter()).flat_map(|f| f.labels.iter().map(move |l| (f, *l))).enumerate() {
             let calls = (l..f.end).step_by(4).take(40).any(|a| matches!(im.word(a), w if w >> 26 == 0 && matches!(w & 63, 12 | 13) || w >> 26 == 16));
-            if k % every != 0 || l == im.vblank_wait || calls {
+            // JITCHECK_FLOAT=1: only blocks with float, vector or 128-bit instructions
+            let plain = std::env::var_os("JITCHECK_FLOAT").is_some() && !(l..f.end).step_by(4).take(8).any(|a| matches!(im.word(a) >> 26, 17 | 18 | 28));
+            if plain || k % every != 0 || l == im.vblank_wait || calls {
                 continue;
             }
             let s = random(&mut g, &first, l);

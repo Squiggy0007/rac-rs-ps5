@@ -30,6 +30,7 @@ def run(*a): r = subprocess.run([f"{build}/racrs-launcher-test", *a], env=env, c
 code, said = run("images"); print(said)
 assert "Ratchet & Clank (USA).iso|SCUS_971.99|rac1||1" in said and "copying.iso|SCUS_971.99|rac1|still being copied, or damaged|0" in said and "uya.iso|SCES_524.56|rac3||0" in said
 def zipped(path, files, top="PPSA94792/"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for n, d in files.items(): z.writestr(top + n, d)
 def tree(): return {os.path.relpath(os.path.join(d, f), app): open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(app) for f in fs if "/.update" not in d}
@@ -42,4 +43,28 @@ zipped(f"{work}/bad.zip", new); b = bytearray(open(f"{work}/bad.zip", "rb").read
 code, said = run("install", f"{work}/bad.zip"); print(said); assert code == 1 and tree() == before
 zipped(f"{work}/new.zip", new); code, said = run("install", f"{work}/new.zip"); print(said); after = tree()
 assert code == 0 and not os.path.exists(f"{work}/new.zip") and all(after[n] == d for n, d in new.items()) and "gone.txt" not in after and after["mine.txt"] == b"the player's"
-shutil.rmtree(f"{app}/.update"); print("all good")
+shutil.rmtree(f"{app}/.update")
+# texture packs: a zip, and 7z files if this computer can make them
+pics = {f"SCUS-97199/replacements/{n:x}-{n * 7:x}-00005dd3.{'dds' if n % 3 else 'png'}": os.urandom(50_000 + n * 997) + bytes(200_000) for n in range(1, 60)}
+rest = {"SCUS-97199/readme.txt": b"hello", "SCUS-97199/dumps/1-2-00005dd3.png": b"x"}
+def packs_there(id_, game="rac1"):
+    at = f"{work}/data/" + ("" if game == "rac1" else game + "/") + f"mods/{id_}/textures"
+    return {os.path.relpath(os.path.join(d, f), at): open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(at) for f in fs}
+zipped(f"{work}/data/packs/SCUS-97199_HD Remaster.zip", dict(pics, **rest), "")
+code, said = run("pack", "rac1", f"{work}/data/packs/SCUS-97199_HD Remaster.zip"); assert code == 0 and packs_there("scus-97199-hd-remaster") == pics, said
+said = run("packs")[1]; assert "archive|SCUS-97199_HD Remaster.zip|rac1" in said and "pack|rac1|scus-97199-hd-remaster|SCUS-97199 HD Remaster|1" in said, said
+assert run("pack-off", "rac1", "scus-97199-hd-remaster")[0] == 0 and "Remaster|0" in run("packs")[1]
+assert run("pack-on", "rac1", "scus-97199-hd-remaster")[0] == 0 and "Remaster|1" in run("packs")[1]
+seven = shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
+if seven:
+    for name, how in {"solid": ["-m0=lzma2", "-md=1m"], "loose": ["-ms=off"], "lzma": ["-m0=lzma", "-md=64k"], "copy": ["-m0=copy"], "plain-header": ["-mhc=off"]}.items():
+        src = f"{work}/src7"; shutil.rmtree(src, ignore_errors=True)
+        for n, d in dict(pics, **rest).items(): put(f"{src}/{n}", d)
+        out = f"{work}/data/packs/{name}.7z"
+        subprocess.run([seven, "a", *how, out, "SCUS-97199"], cwd=src, check=True, stdout=subprocess.DEVNULL)
+        code, said = run("pack", "rac2", out); assert code == 0 and packs_there(name, "rac2") == pics, (name, said)
+    b = bytearray(open(out, "rb").read()); b[len(b) // 3] ^= 1; put(f"{work}/data/packs/bad.7z", b)
+    code, said = run("pack", "rac2", f"{work}/data/packs/bad.7z"); assert code == 1 and "error: " in said and not packs_there("bad", "rac2"), said
+else: print("no 7z here: 7z packs not tested")
+assert run("pack-remove", "rac1", "scus-97199-hd-remaster")[0] == 0 and not packs_there("scus-97199-hd-remaster")
+print("all good")

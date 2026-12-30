@@ -12,6 +12,7 @@
 #include "art.h"
 #include "host.h"
 #include "install.h"
+#include "packs.h"
 
 namespace {
 
@@ -104,12 +105,18 @@ void App::refresh() {
     for (const Game& g : m_library.games()) m_states.push_back(state_of(g));
 }
 
-// The game's crash report (/data/rac-ps5/crash.txt, written by ps5/shell/main.c), unless the player has put it away.
+namespace {
+// Where a game keeps its saves, mods and logs: the first one beside the launcher's files, the others in a folder of their own.
+std::string home(const Paths& p, const Game& g) { return g.id == "rac1" ? p.data : p.data + "/" + g.id; }
+std::string crash_key(const Game& g) { return g.id == "rac1" ? "crash_seen" : "crash_seen_" + g.id; }
+}  // namespace
+
+// The game's crash report (crash.txt in its folder, written by ps5/shell/main.c), unless the player has put it away.
 std::string App::new_crash(const Game& g) const {
     struct stat s;
-    if (!m_library.has_program(g) || stat((m_library.paths().data + "/crash.txt").c_str(), &s) != 0) return "";
+    if (!m_library.has_program(g) || stat((home(m_library.paths(), g) + "/crash.txt").c_str(), &s) != 0) return "";
     const std::string at = std::to_string(static_cast<long long>(s.st_mtime));
-    return m_library.value("crash_seen") == at ? "" : at;
+    return m_library.value(crash_key(g)) == at ? "" : at;
 }
 
 GameState App::state_of(const Game& g) const {
@@ -229,9 +236,39 @@ void App::more() {
                 (own ? " Its disc image takes " + size_text(now.image->size) + "; it can stay for the next time, or go too." : now.image ? " Its disc image stays where it is." : ""), std::move(how));
         }, false, true});
     }
+    if (s.kind != GameState::Kind::Later) b.push_back({"Texture packs", [this] { texture_packs(); }});
     b.push_back({"Look for disc images", [this] { look(); toast("Looking for disc images."); }});
     b.push_back({"Close", [] {}});
     ask(s.game->title, text, std::move(b), true);
+}
+
+// PCSX2 texture packs of the game at hand: what is installed, and archives that could be.
+void App::texture_packs() {
+    const Game& g = *here().game;
+    const Paths paths = m_library.paths();
+    files::make_dirs(packs::folder(paths));
+    std::vector<Button> b;
+    std::string error;
+    const auto have = packs::installed(paths, g.id);
+    for (const packs::Pack& p : have) b.push_back({p.name + (p.on ? ": on" : ": off"), [this, paths, id = g.id, p] {
+        ask(p.name, "A change shows the next time the game is started.", {{p.on ? "Turn it off" : "Turn it on", [this, paths, id, p] {
+            std::string why;
+            if (!packs::set_on(paths, id, p.id, !p.on, why)) toast(why, true);
+            else toast(p.name + (p.on ? " is off." : " is on."));
+        }, true}, {"Delete it", [this, paths, id, p] {
+            if (wait_for_job()) return;
+            m_jobs.start("pack-remove", "Deleting " + p.name, {Step{"Deleting", 0, [paths, id, p](const auto& line, const auto&) { std::string why; if (packs::remove(paths, id, p.id, why)) return 0; line("error: " + why); return 1; }}});
+        }, false, true}, {"Cancel", [] {}}});
+    }});
+    for (const packs::Archive& a : packs::archives(m_library)) if (a.game.empty() || a.game == g.id) b.push_back({"Install " + a.name + " (" + size_text(a.size) + ")", [this, paths, id = g.id, a] {
+        if (wait_for_job()) return;
+        m_details = false;
+        m_jobs.start("pack", a.name, {Step{"Unpacking the texture pack", 0, [paths, id, a](const auto& line, const auto& go_on) { return packs::install(paths, id, a.path, line, go_on); }}});
+        go(Page::Settings);
+    }});
+    b.push_back({"Close", [] {}});
+    ask("Texture packs", have.empty() && b.size() == 1 ? "No pack was found. Put a pack made for PCSX2, as a .7z or .zip file, into " + packs::folder(paths) + " or on a USB drive, and open this again."
+        : "Packs made for PCSX2, as .7z or .zip files in " + packs::folder(paths) + " or on a USB drive.", std::move(b), true);
 }
 
 void App::ended() {
@@ -246,7 +283,10 @@ void App::ended() {
             toast(t, true);
         }, true}});
     }
-    if (j.state == JobView::State::Stopped) toast("Stopped. What is downloaded is kept for the next try.");
+    if (j.state == JobView::State::Done && j.kind == "pack") toast("The texture pack is installed and on. You can delete the archive now.");
+    if (j.state == JobView::State::Done && j.kind == "pack-remove") toast("The texture pack is deleted.");
+    if (j.state == JobView::State::Stopped && j.kind == "pack") toast("Stopped. Nothing was changed.");
+    else if (j.state == JobView::State::Stopped) toast("Stopped. What is downloaded is kept for the next try.");
     if (j.state != JobView::State::Failed) m_jobs.forget();
 }
 
@@ -691,10 +731,10 @@ void App::games_page() {
 
     if (!s.crash.empty() && s.kind == GameState::Kind::Play) {
         const float x = kRight - 26 - c.width(Font::SemiBold, 60 * .37f, "Dismiss") - 60 * .88f, top = y;
-        const float h = notice(kLeft, y, kWide, "The game crashed last time. That is a problem in this port, not something you did, and your saves are kept. These files help to fix it: crash.txt, start.txt and stderr.txt in " + m_library.paths().data, true, kRight - x + 20);
+        const float h = notice(kLeft, y, kWide, "The game crashed last time. That is a problem in this port, not something you did, and your saves are kept. These files help to fix it: crash.txt, start.txt and stderr.txt in " + home(m_library.paths(), *s.game), true, kRight - x + 20);
         button("crash", x, top + (h - 60) / 2, "Dismiss", nullptr, [this] {
             std::string error;
-            if (!m_library.set_value("crash_seen", here().crash, error)) toast(error, true);
+            if (!m_library.set_value(crash_key(*here().game), here().crash, error)) toast(error, true);
             m_focus[focus_key(1)] = "main";
             refresh();
         }, 0);
@@ -750,7 +790,7 @@ void App::games_page() {
     else if (s.kind == GameState::Kind::Play)
         words(kDisc, "Runs from your disc image", s.image->path + ". The PS5 builds the game's code from it as the game starts, so nothing has to be prepared.");
     else
-        words(kFolder, "Your disc", "Copy the image (.iso) of your own disc to " + m_library.paths().images() + " on the PS5. A disc image that OpenRAC already has is found too, and Settings has a button to choose any other folder. This game plays from the United States disc (SCUS-97199).");
+        words(kFolder, "Your disc", "Copy the image (.iso) of your own disc to " + m_library.paths().images() + " on the PS5. A disc image that OpenRAC already has is found too, and Settings has a button to choose any other folder. This game plays from the United States disc" + (s.game->discs.empty() ? "" : " (" + s.game->discs[0].serial.substr(0, 4) + "-" + s.game->discs[0].serial.substr(5, 3) + s.game->discs[0].serial.substr(9) + ")") + ".");
     end_scroll(y + 12);
 }
 

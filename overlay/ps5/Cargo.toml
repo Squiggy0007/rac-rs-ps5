@@ -8,7 +8,14 @@ license = "GPL-3.0-or-later"
 crate-type = ["staticlib"]
 
 [dependencies]
-rac-rs = { path = "../rac-rs" }
+rac-rs = { path = "../rac-rs", optional = true }
+rac2 = { path = "../rac-rs/crates/rac2", optional = true }
 rac-engine = { path = "../rac-rs/crates/engine" }
 ee-jit = { path = "../jit" }
 log = "0.4"
+
+# One game a program: build.sh rac1 / rac2.
+[features]
+default = ["game1"]
+game1 = ["dep:rac-rs"]
+game2 = ["dep:rac2"]

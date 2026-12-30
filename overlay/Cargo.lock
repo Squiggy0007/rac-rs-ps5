@@ -1664,6 +1664,7 @@ dependencies = [
  "log",
  "rac-engine",
  "rac-rs",
+ "rac2",
 ]
 
 [[package]]
@@ -1715,6 +1716,20 @@ dependencies = [
  "ee-game",
  "ee-oracle",
  "gilrs",
+ "pollster",
+ "rac-engine",
+ "rac-formats",
+ "rayon",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "rac2"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "ee-oracle",
  "pollster",
  "rac-engine",
  "rac-formats",

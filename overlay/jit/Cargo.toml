@@ -20,3 +20,7 @@ path = "src/bin/jitbuild.rs"
 [[bin]]
 name = "fronts"
 path = "src/bin/fronts.rs"
+
+[[bin]]
+name = "list2"
+path = "src/bin/list2.rs"

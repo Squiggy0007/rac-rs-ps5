@@ -8,12 +8,14 @@ const LEVEL_CODE: u32 = 0x15_ef00;
 /// Function addresses of the USA disc (addresses only).
 static USA: &str = include_str!("../fns_usa.txt");
 
-fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+pub(crate) fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()))
 }
 
-/// The boot program (`SCUS_971.99`) of the disc image.
-fn boot_file(iso: &str) -> Option<Vec<u8>> {
+const SERIAL: &str = "SCUS_971.99";
+
+/// The boot program of the disc image, `name`.
+fn boot_file(iso: &str, name: &str) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(iso).ok()?;
     let mut rd = |at: u64, n: usize| {
         let mut v = vec![0; n];
@@ -28,8 +30,7 @@ fn boot_file(iso: &str) -> Option<Vec<u8>> {
             o = (o / 2048 + 1) * 2048;
             continue;
         }
-        let name = &dir[o + 33..o + 33 + dir[o + 32] as usize];
-        if name.starts_with(b"SCUS_971.99") {
+        if dir[o + 33..o + 33 + dir[o + 32] as usize].starts_with(name.as_bytes()) {
             return rd(u32_at(&dir, o + 2)? as u64 * 2048, u32_at(&dir, o + 10)? as usize);
         }
         o += n;
@@ -38,8 +39,8 @@ fn boot_file(iso: &str) -> Option<Vec<u8>> {
 }
 
 /// RAM with the boot program alone.
-pub fn boot_image(iso: &str) -> Option<Vec<u8>> {
-    let elf = boot_file(iso)?;
+pub fn boot_image(iso: &str, serial: &str) -> Option<Vec<u8>> {
+    let elf = boot_file(iso, serial)?;
     let mut ram = vec![0u8; RAM];
     let (ph, n) = (u32_at(&elf, 28)? as usize, u16::from_le_bytes(elf.get(44..46)?.try_into().ok()?) as usize);
     for i in 0..n {
@@ -54,7 +55,7 @@ pub fn boot_image(iso: &str) -> Option<Vec<u8>> {
 
 /// RAM right after level `level` was loaded: the boot program and the level's code.
 pub fn image(iso: &str, level: u32) -> Option<Vec<u8>> {
-    let mut ram = boot_image(iso)?;
+    let mut ram = boot_image(iso, SERIAL)?;
     ram[LEVEL_CODE as usize..].fill(0);
     let (lo, code) = ee_oracle::isolvl::overlay_image(level)?;
     ram.get_mut(*lo as usize..*lo as usize + code.len())?.copy_from_slice(code);
@@ -101,7 +102,7 @@ pub fn front(iso: &str, again: bool) -> Option<(Vec<u8>, Vec<(u32, u32)>)> {
     };
     let toc = rd(1500 * 2048, 0x2960)?;
     let data = rd(u32_at(&toc, 0x4f8)? as u64 * 2048, u32_at(&toc, 0x4fc)? as usize * 2048)?;
-    let mut ram = boot_image(iso)?;
+    let mut ram = boot_image(iso, SERIAL)?;
     let end = ram.iter().rposition(|&b| b != 0)? as u32 & !3;
     if again {
         ram[LEVEL_CODE as usize..].fill(0);
@@ -155,7 +156,7 @@ enum Job {
 fn build_one(iso: &str, j: Job) -> Result<usize, String> {
     let (tag, sets) = match j {
         Job::Boot => {
-            let ram = boot_image(iso).ok_or("no boot program on the disc")?;
+            let ram = boot_image(iso, SERIAL).ok_or("no boot program on the disc")?;
             (None, crate::translate::compile(&usa_part(&ram, None, true), PART, false)?)
         }
         Job::Level(l) => {
@@ -179,7 +180,7 @@ fn build_one(iso: &str, j: Job) -> Result<usize, String> {
     Ok(n)
 }
 
-fn say(what: &str, t: std::time::Instant, r: Result<usize, String>) {
+pub(crate) fn say(what: &str, t: std::time::Instant, r: Result<usize, String>) {
     let mb = crate::translate::BUILT.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1048576.0;
     match r {
         Ok(n) => eprintln!("jit: {what}: {n} functions in {} ms ({mb:.1} MB of code so far)", t.elapsed().as_millis()),

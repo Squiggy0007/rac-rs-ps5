@@ -1,2 +1,5 @@
-- Frame Generation: fixed the fault that made build 20 slower and slower until about 19 real frames a second were left. Nothing waits on its own timing any more.
-- Test build: stderr.txt now also says where the game's own thread spends its time. That thread is why Novalis runs a little slow.
+- Going Commando is here: first test version, from your own United States disc. It has a folder, saves and settings of its own.
+- Texture packs: put a pack made for PCSX2 (.7z or .zip) into /data/rac-ps5/packs, then press Options on the game and choose Texture packs.
+- The game's own code runs much faster, for less slow motion on busy planets such as Novalis.
+- Frame Generation: an FPS limit of 60 now means 60 real frames, shown as 120 on a 120 Hz screen.
+- The HUD no longer makes the picture wait, and writing the log no longer stops the game.

@@ -37,10 +37,14 @@ endforeach()
 set(MBEDTLS_USER_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/tls_config.h" CACHE FILEPATH "" FORCE)
 FetchContent_MakeAvailable(mbedtls)
 
-add_library(racrs_launcher_core STATIC src/net.cpp src/update.cpp src/json.cpp src/digest.cpp src/files.cpp src/library.cpp src/jobs.cpp src/install.cpp)
+# 7-Zip's own small reader (public domain), for texture packs.
+add_library(racrs_lzma STATIC third_party/lzma/7zAlloc.c third_party/lzma/7zArcIn.c third_party/lzma/7zBuf.c third_party/lzma/7zCrc.c third_party/lzma/7zCrcOpt.c
+  third_party/lzma/7zStream.c third_party/lzma/CpuArch.c third_party/lzma/LzmaDec.c third_party/lzma/Lzma2Dec.c third_party/lzma/7zDec.c third_party/lzma/Bcj2.c
+  third_party/lzma/Bra.c third_party/lzma/Bra86.c third_party/lzma/Delta.c)
+add_library(racrs_launcher_core STATIC src/net.cpp src/update.cpp src/json.cpp src/digest.cpp src/files.cpp src/library.cpp src/jobs.cpp src/install.cpp src/packs.cpp)
 target_include_directories(racrs_launcher_core PUBLIC src)
 target_compile_options(racrs_launcher_core PRIVATE -Wall -Wextra)
-target_link_libraries(racrs_launcher_core PRIVATE mbedtls)
+target_link_libraries(racrs_launcher_core PRIVATE mbedtls racrs_lzma)
 add_library(racrs_launcher_ui STATIC src/draw.cpp src/art.cpp src/app.cpp)
 target_link_libraries(racrs_launcher_ui PUBLIC racrs_launcher_core SDL3::SDL3-static)
 target_compile_options(racrs_launcher_ui PRIVATE -Wall -Wextra)

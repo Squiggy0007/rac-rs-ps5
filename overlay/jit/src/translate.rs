@@ -16,6 +16,9 @@ const TABLE_LO: u32 = 0x10_0000;
 macro_rules! at {
     ($($f:tt)+) => { offset_of!(Cpu, $($f)+) as i32 - BIAS };
 }
+#[path = "vec.rs"]
+mod vec;
+
 fn gr(r: usize) -> i32 {
     at!(r) + 16 * r as i32
 }
@@ -346,7 +349,7 @@ impl Held {
 /// Code away from the straight path, written after the function.
 enum Cold {
     Poll { from: Label, body: Label, n: u32, l: u32, last: u32, brl: u32, after: usize },
-    Mem { from: Label, back: Label, done: Label, before: Held, held: Held, op: u32, pc: u32, k: u32, rem: u32, n: u32, last: u32, brl: u32, after: usize },
+    Mem { sticky: bool, from: Label, back: Label, done: Label, before: Held, held: Held, op: u32, pc: u32, k: u32, rem: u32, n: u32, last: u32, brl: u32, after: usize },
     /// A block's end after the interpreter ran it.
     After { id: usize, how: After },
     Leave { from: Label, t: u32 },
@@ -387,6 +390,15 @@ struct Gen<'a> {
     vec: i32,
     /// tests: every block returns at its end
     single: bool,
+    /// Constants for the vector instructions, and the EE's addition (vec.rs).
+    pool: Vec<Label>,
+    sum: Label,
+    /// The function at hand runs with the PS2's rounding.
+    chop: bool,
+    /// Instructions of the block at hand whose flags are overwritten before anything reads them.
+    dead: HashSet<u32>,
+    /// x6 and x7 hold what those instructions leave in the status.
+    sticky: bool,
 }
 
 impl Gen<'_> {
@@ -395,12 +407,23 @@ impl Gen<'_> {
         self.more.len() - 1
     }
     fn state(&mut self) {
+        self.quiet();
         self.a.lea64(DI, BP, -BIAS);
     }
+    /// Other code runs with the usual rounding, and may use every vector register. Before the arguments are set: `quiet`.
     fn call(&mut self, h: H) {
+        debug_assert!(!self.sticky);
+        self.chop_off();
         let mut l = std::mem::take(&mut self.thunks[h as usize]);
         self.a.call(&mut l);
         self.thunks[h as usize] = l;
+        self.chop_on();
+    }
+    /// Before a call: what x6 and x7 collected goes to the state. Uses `CX` and `DX`.
+    fn quiet(&mut self) {
+        if std::mem::take(&mut self.sticky) {
+            self.sticky_out();
+        }
     }
     /// Guest register to a host register (kept).
     fn get(&mut self, r: usize) -> u8 {
@@ -618,6 +641,7 @@ impl Gen<'_> {
 
     /// A result of a float helper called with f[x], f[y] (and a third value from the state).
     fn float(&mut self, h: H, x: usize, y: usize, third: Option<i32>, out: i32) {
+        self.quiet();
         self.held.drop_all();
         self.a.ld32(DI, BP, fr(x));
         self.a.ld32(SI, BP, fr(y));
@@ -671,6 +695,7 @@ impl Gen<'_> {
                         self.a.st32(AX, BP, fr(fd));
                     }
                     48 | 50 | 52 | 54 => {
+                        self.quiet();
                         self.held.drop_all();
                         if f == 48 {
                             self.a.mov_i(AX, 0);
@@ -732,8 +757,9 @@ impl Gen<'_> {
         let done = match o {
             47 | 51 => true,
             0 => self.special(op),
-            17 => self.cop1(op),
-            18 => self.cop2(op),
+            17 => self.fpu(op) || self.cop1(op),
+            18 => self.vu(op, pc) || self.cop2(op),
+            28 => self.mmi(op),
             8..=15 | 24 | 25 if rt == 0 => true,
             8 | 9 => {
                 self.into32(AX, rs);
@@ -872,7 +898,7 @@ impl Gen<'_> {
         }
         let mut done = Label::default();
         self.a.here(&mut done);
-        self.cold.push(Cold::Mem { from, back, done, before, held: self.held.clone(), op, pc, k, rem, n, last: b.last, brl: b.brl, after });
+        self.cold.push(Cold::Mem { sticky: self.sticky, from, back, done, before, held: self.held.clone(), op, pc, k, rem, n, last: b.last, brl: b.brl, after });
     }
 
     /// Sets the flags for a branch; the condition code that takes it (None: never taken / always, see the bool).
@@ -941,8 +967,10 @@ impl Gen<'_> {
     /// The call at a block's end: the state is at the target `t`; afterwards on to `ret`.
     fn guest_call(&mut self, t: u32, ret: u32) {
         self.state();
-        if !self.single && let Some(l) = self.owner.get(&t).and_then(|e| self.entries.get_mut(e)) {
-            self.a.call(l);
+        if !self.single && let Some(e) = self.owner.get(&t).copied().filter(|e| self.entries.contains_key(e)) {
+            self.chop_off();
+            self.a.call(self.entries.get_mut(&e).unwrap());
+            self.chop_on();
         } else {
             self.a.mov_i(SI, t as u64);
             self.a.mov_i(DX, ret as u64);
@@ -1025,6 +1053,10 @@ impl Gen<'_> {
             End::Branch => Block { n: k + 2, k, last: p + 4, brl: if likely { p } else { 0 }, pc: p },
         };
         let after = self.new_label();
+        let slot = (end == End::Branch).then(|| (p + 4, im.word(p + 4)));
+        let ops: Vec<(u32, u32)> = (l..p).step_by(4).map(|a| (a, im.word(a))).chain(slot).collect();
+        self.dead = vec::dead_flags(&ops, likely);
+        self.sticky = false;
         if b.n != 0 {
             let (mut from, mut body) = (Label::default(), Label::default());
             self.a.lea64(AX, R14, b.n as i32);
@@ -1223,7 +1255,7 @@ impl Gen<'_> {
                     self.to(Some(E), after);
                     self.to_ret(None);
                 }
-                Cold::Mem { mut from, mut back, mut done, before, held, op, pc, k, rem, n, last, brl, after } => {
+                Cold::Mem { sticky, mut from, mut back, mut done, before, held, op, pc, k, rem, n, last, brl, after } => {
                     self.a.here(&mut from);
                     let mut no = Label::default();
                     self.a.lea64(CX, AX, -0x7000_0000);
@@ -1233,15 +1265,24 @@ impl Gen<'_> {
                     self.a.rr(true, 0x01, AX, R13);
                     self.a.jmp(&mut back);
                     self.a.here(&mut no);
+                    if sticky {
+                        self.sticky_out();
+                    }
                     self.state();
                     self.a.rr(false, 0x89, SI, AX);
                     self.a.mov_i(DX, n as u64);
                     self.call(H::Place);
+                    if sticky {
+                        self.sticky_clear();
+                    }
                     self.reload(&before);
                     self.a.ri(true, 7, AX, -1);
                     self.a.jcc(NE, &mut back);
                     self.mem_args(op, pc, k, rem, last, brl);
                     self.call(H::Hw);
+                    if sticky {
+                        self.sticky_clear();
+                    }
                     self.reload(&held);
                     self.a.ri(false, 7, AX, 1);
                     self.a.jcc(B, &mut done);
@@ -1299,6 +1340,8 @@ impl Gen<'_> {
         self.a.here(&mut e);
         self.entries.insert(lo, e);
         prologue(&mut self.a);
+        self.chop = (lo..hi).step_by(4).filter(|&a| vec::is_float(self.im.word(a))).count() >= 3;
+        self.chop_on();
         self.a.lea64(BP, DI, BIAS);
         self.a.ld64(R12, BP, self.ram_at);
         self.a.ld64(R13, BP, self.spr_at);
@@ -1381,6 +1424,7 @@ impl Gen<'_> {
         self.a.jcc(E, &mut call);
         // on in the other function, in place of this one
         self.state();
+        self.chop_off();
         epilogue(&mut self.a);
         self.a.b.pop();
         self.a.jmp_r(AX);
@@ -1390,6 +1434,7 @@ impl Gen<'_> {
         let mut l = std::mem::take(&mut self.ret);
         self.a.here(&mut l);
         self.ret = l;
+        self.chop_off();
         epilogue(&mut self.a);
         while self.a.at() & 3 != 0 {
             self.a.u8(0xcc);
@@ -1431,6 +1476,11 @@ pub fn compile(im: &Image, chunk: u32, single: bool) -> Result<Vec<&'static [Fn]
         spr_at: mem + offset_of!(ee_core::mem::Mem, spr) as i32 + vec,
         vec,
         single,
+        pool: Vec::new(),
+        sum: Label::default(),
+        chop: false,
+        dead: HashSet::new(),
+        sticky: false,
     };
     for (i, h) in helpers().into_iter().enumerate() {
         let mut l = std::mem::take(&mut g.thunks[i]);
@@ -1440,6 +1490,7 @@ pub fn compile(im: &Image, chunk: u32, single: bool) -> Result<Vec<&'static [Fn]
         g.a.u64(h);
         g.a.jmp_r(AX);
     }
+    g.start();
     let mut sets = Vec::new();
     let mut i = 0;
     while i < im.fns.len() {

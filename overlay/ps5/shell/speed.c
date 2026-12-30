@@ -19,7 +19,9 @@
 #include <unistd.h>
 #include <x86intrin.h>
 
+#ifndef DATA_DIR
 #define DATA_DIR "/data/rac-ps5"
+#endif
 #define CODE_SPAN 0x20000000ull
 #define CLK_MONO 4
 #define CLK_THREAD 14
@@ -289,7 +291,7 @@ static void top(const char *title, int n, int total, int show, int named)
     say(" %s", title);
     for (int i = 0; i < k && i < show; i++) {
         double pc = 100.0 * g_counts[i].n / total;
-        if (pc < 0.3) break;
+        if (pc < 0.15) break;
         if (named && g_counts[i].key >= 0 && g_counts[i].key < g_nnames) say("  %5.1f%% %s", pc, g_names[g_counts[i].key].name);
         else say("  %5.1f%% %s%llx", pc, g_counts[i].key < 0 ? "-" : "+", (unsigned long long)llabs((long long)g_counts[i].key));
     }
@@ -318,8 +320,8 @@ static void report(int window, const char *mode, uint64_t cpu, uint64_t wall)
         top(line, k, n, 12, g_nnames > 0);
     }
     k = 0;
-    for (int i = 0; i < n; i++) if (g_samples[i].inside == 1) g_keys[k++] = g_samples[i].at & ~63ll;
-    top("hottest places:", k, n, 8, 0);
+    for (int i = 0; i < n; i++) if (g_samples[i].inside == 1) g_keys[k++] = g_samples[i].at & ~255ll;
+    top("hottest places:", k, n, 60, 0);
     k = 0;
     for (int i = 0; i < n; i++) if (g_samples[i].inside == 2) g_keys[k++] = g_samples[i].at & ~255ll;
     top("the game's own code (block, place):", k, n, 40, 0);
@@ -361,7 +363,7 @@ static void *sampler(void *arg)
             double off = fabs(clock_steer());
             if (off > worst) worst = off;
         }
-        if (window >= 24) { nanosleep(&idle, NULL); continue; }
+        if (window >= (g_fd == 2 ? 8 : 40)) { nanosleep(&idle, NULL); continue; }
         if (now - t0 > 10000000000ull) {
             const uint64_t c1 = atomic_load(&g_ee_cpu), w1 = atomic_load(&g_ee_wall);
             if (atomic_load(&g_have_ee)) {

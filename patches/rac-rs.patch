@@ -17,9 +17,18 @@ index dd702fc..f89d5f9 100644
      #[inline]
      pub fn enter(&self, kind: Kind, pc: u32) -> Mark {
 diff --git a/oracle/src/lib.rs b/oracle/src/lib.rs
-index a4babb4..85eb953 100644
+index a4babb4..4152726 100644
 --- a/oracle/src/lib.rs
 +++ b/oracle/src/lib.rs
+@@ -13,7 +13,7 @@ macro_rules! env_on {
+ 
+ pub mod isolvl;
+ #[allow(dead_code)]
+-mod wad;
++pub mod wad;
+ pub mod clock;
+ pub mod cold;
+ pub mod ver;
 @@ -25,6 +25,7 @@ pub mod hs_fast;
  pub mod hs_hands;
  pub mod hs_reloc;
@@ -28,7 +37,19 @@ index a4babb4..85eb953 100644
  pub mod fnprof_rt;
  pub mod gs;
  pub mod hle;
-@@ -635,13 +636,23 @@ impl Machine {
+@@ -623,7 +624,10 @@ impl Machine {
+                     // A new level's overlay: its recompiled functions (none while the loader replaces the overlay).
+                     let lvl = rec::level_key(&c.mem);
+                     let ld = rec::loader(&c.mem);
+-                    if c.rec.as_ref().is_some_and(|t| t.level != lvl || t.loader != ld) {
++                    if let Some(f) = rec::EACH_FIELD.get() {
++                        f(&c.mem);
++                    }
++                    if c.rec.as_ref().is_some_and(|t| t.level != lvl || t.loader != ld || t.behind(&c.mem)) {
+                         c.rec = Some(Box::new(rec::Table::build(&c.mem, lvl)));
+                         c.rec_unwind = true;
+                     }
+@@ -635,13 +639,23 @@ impl Machine {
                  }));
                  c.rec_catch = true;
                  let r = loop {
@@ -59,21 +80,77 @@ index a4babb4..85eb953 100644
                      match r {
                          Err(x) if x.is::<RecRebuilt>() => continue,
                          r => break r,
+diff --git a/oracle/src/rc2/mod.rs b/oracle/src/rc2/mod.rs
+index bdce7c7..960b11a 100644
+--- a/oracle/src/rc2/mod.rs
++++ b/oracle/src/rc2/mod.rs
+@@ -47,6 +47,14 @@ pub fn next_level_addr() -> u32 {
+     if crate::ver::rc2_jp() { NEXT_LEVEL_JP } else if crate::ver::rc2_usa() { NEXT_LEVEL_USA } else { NEXT_LEVEL }
+ }
+ 
++/// PS5 port: the front end that the USA disc's game loads after Quit Game is in RAM: the first words of its movie player
++/// (rac-rs/src/rac2/movie_overlay.rs `FRONT_ENTRY_USA`, `FRONT_SIG_USA`; at 0x34a990 no other code starts like this).
++pub const FRONT_COPY_USA: (u32, [u32; 4]) = (0x34a990, [0x27bd_ffd0, 0x3c01_001b, 0xac26_2328, 0xffb2_0010]);
++pub fn front_copy(mem: &crate::mem::Mem) -> bool {
++    let (a, sig) = FRONT_COPY_USA;
++    crate::ver::rc2_usa() && mem.ram[a as usize..a as usize + 16].chunks_exact(4).zip(sig).all(|(b, w)| b == w.to_le_bytes())
++}
++
+ /// Stub rules (oracle/stubs.txt format) and cold-boot hook rules (cold_hooks.txt format) of R&C2, used instead of R&C1's.
+ pub const STUBS: &str = include_str!("stubs.txt");
+ pub const HOOKS: &str = include_str!("cold_hooks.txt");
 diff --git a/oracle/src/rec/mod.rs b/oracle/src/rec/mod.rs
-index 9d534a8..9ec6c4c 100644
+index 9d534a8..2fe4dfc 100644
 --- a/oracle/src/rec/mod.rs
 +++ b/oracle/src/rec/mod.rs
-@@ -20,6 +20,9 @@ pub use ee_core::rec::Fn;
+@@ -20,6 +20,27 @@ pub use ee_core::rec::Fn;
  /// when all its functions match RAM, because its functions call each other directly.
  static SETS: std::sync::Mutex<Vec<(Option<u32>, &'static [Fn])>> = std::sync::Mutex::new(Vec::new());
  
 +/// PS5 port: called with the level byte before every table build, so that a compiler in the game can add that level's sets first.
 +pub static BEFORE_BUILD: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 +
++/// PS5 port: called at every vblank with the RAM (R&C2: a compiler in the game makes the code of the level that comes).
++pub static EACH_FIELD: std::sync::OnceLock<fn(&Mem)> = std::sync::OnceLock::new();
++
++/// PS5 port: the tag of R&C2's level n is `GAME2_LEVEL + n`: its levels go past `FRONT_LEVEL`. Such a set is watched (`Table::pending`)
++/// only while its level is one of `near`, so that the levels seen before cost nothing at every FlushCache.
++pub const GAME2_LEVEL: u32 = 0x100;
++/// The tag of the front end that R&C2 loads after Quit Game (`crate::rc2::front_copy`), watched only while it is there.
++pub const GAME2_FRONT: u32 = 20;
++
++/// R&C2: the level it is in, the level it loads, and `GAME2_FRONT` while that front end is in RAM (else `u32::MAX`). R&C1: nothing.
++pub fn near(mem: &Mem) -> [u32; 3] {
++    if !crate::ver::rc2() {
++        return [u32::MAX; 3];
++    }
++    let level = |a| Some(rd(mem, a)).filter(|&l| l < 27).map_or(u32::MAX, |l| GAME2_LEVEL + l);
++    [level(crate::rc2::level_addr()), level(crate::rc2::next_level_addr()), if crate::rc2::front_copy(mem) { GAME2_FRONT } else { u32::MAX }]
++}
++
  /// Adds a generated set that is not tied to a level (once per set).
  pub fn register(set: &'static [Fn]) {
      register_at(None, set);
-@@ -207,6 +210,9 @@ impl Table {
+@@ -39,7 +60,7 @@ pub fn register_level(level: u32, set: &'static [Fn]) {
+ pub const FRONT_LEVEL: u32 = 19;
+ 
+ fn is_front(tag: Option<u32>) -> bool {
+-    tag.is_some_and(|l| l >= FRONT_LEVEL)
++    tag.is_some_and(|l| (FRONT_LEVEL..GAME2_LEVEL).contains(&l))
+ }
+ 
+ fn register_at(tag: Option<u32>, set: &'static [Fn]) {
+@@ -198,6 +219,9 @@ pub struct Table {
+     /// function list ~800 KB, so a lookup was two dependent cache misses (K2: 38 % of call_dyn_frame on that line). Part of the
+     /// table, so every rebuild starts empty; `map` / `fns` never change after the build.
+     dcache: Box<[std::cell::Cell<(u32, Option<fn(&mut ee_core::cpu::Cpu)>)>]>,
++    /// PS5 port: the number of sets there were, and `near`, when built (`behind`).
++    known: usize,
++    near: [u32; 3],
+ }
+ 
+ /// Entries of `Table::dcache` (16 KB).
+@@ -207,6 +231,9 @@ impl Table {
      pub fn build(mem: &Mem, level: u32) -> Table {
          // A rebuild follows every overlay load (FlushCache): the host learns which overlay is in RAM (`ver::on_rebuild`).
          crate::ver::rebuilt(&mem.ram);
@@ -83,7 +160,37 @@ index 9d534a8..9ec6c4c 100644
          let sets = SETS.lock().unwrap().clone();
          Table::build_sets(mem, level, &sets)
      }
-@@ -703,7 +709,7 @@ impl Cpu {
+@@ -233,6 +260,8 @@ impl Table {
+             hlin: Vec::new(),
+             spans: Vec::new(),
+             dcache: (0..DCACHE).map(|_| std::cell::Cell::new((u32::MAX, None))).collect(),
++            known: sets.len(),
++            near: near(mem),
+         };
+         if (1..=6).contains(&loader) {
+             return t;
+@@ -259,7 +288,7 @@ impl Table {
+                         t.probe.push((a, rd(mem, a)));
+                     }
+                 }
+-            } else if let Some(b) = bad.filter(|b| (tag == Some(level) || is_front(tag) || (tag.is_none() && crate::ver::rc2())) && b.entry >= lo && b.end <= hi) {
++            } else if let Some(b) = bad.filter(|b| (tag == Some(level) || if crate::ver::rc2() { tag.is_none_or(|l| t.near.contains(&l)) } else { is_front(tag) }) && b.entry >= lo && b.end <= hi) {
+                 t.pending.push((b.entry, b.end, b.hash));
+             }
+             if !used {
+@@ -463,6 +492,11 @@ impl Table {
+         s
+     }
+ 
++    /// PS5 port, R&C2: sets were added since the build, or other levels are near now: time to build again.
++    pub fn behind(&self, mem: &Mem) -> bool {
++        crate::ver::rc2() && (self.near != near(mem) || self.known != SETS.lock().unwrap().len())
++    }
++
+     pub fn len(&self) -> usize {
+         self.fns.len()
+     }
+@@ -703,7 +737,7 @@ impl Cpu {
          let changed = n.sets != t.sets;
          self.rec = Some(Box::new(n));
          if changed && self.rec_catch {
@@ -92,7 +199,7 @@ index 9d534a8..9ec6c4c 100644
          }
      }
  
-@@ -739,7 +745,7 @@ impl Cpu {
+@@ -739,7 +773,7 @@ impl Cpu {
                      self.vblank_cb = Some(f);
                  }
                  if std::mem::take(&mut self.rec_unwind) {
@@ -101,7 +208,7 @@ index 9d534a8..9ec6c4c 100644
                  }
                  true
              }
-@@ -986,6 +992,20 @@ impl Cpu {
+@@ -986,6 +1020,20 @@ impl Cpu {
          self.call_dyn_frame(pc, ra, frame);
      }
  
@@ -178,8 +285,199 @@ index ece7716..b75a01f 100644
          if self.vu0_aot.prof {
              let t0 = rdtsc();
              let r = self.vu0_exec_interp(pc);
+diff --git a/rac-rs/src/engine/gscap.rs b/rac-rs/src/engine/gscap.rs
+index 6cab1da..dfcec44 100644
+--- a/rac-rs/src/engine/gscap.rs
++++ b/rac-rs/src/engine/gscap.rs
+@@ -15,6 +15,8 @@ mod font;
+ pub use font::FontPatch;
+ mod hd;
+ mod hd_gen; // [b56 P2]
++mod gpu_pic;
++pub use gpu_pic::{wanted as pictures_on_gpu, GpuPic, Pix};
+ pub use hd_gen::{hd_buf, hd_recycle};
+ pub use hd::{hd_expect_rows, set_hd_target, HD_MAX_H, HD_MIN_PX_PER_ROW};
+ pub(crate) use hd::{hd_dims, hd_note_rows, hd_target};
+@@ -88,6 +90,8 @@ pub struct Overlay {
+     /// The sharp HUD (lane G, PC extra): the same picture drawn again at the window's resolution by the GPU capture
+     /// (`draw/gpu.rs` hd pass); `retail.rs ov_px` hands it over instead of `px` when it is present. None: the 512-wide picture.
+     pub hd: Option<Hd>,
++    /// The sharp HUD left on the GPU instead (`set_gpu_pictures`; `hd` and `px` are empty then).
++    pub gpu: Option<std::sync::Arc<GpuPic>>,
+     /// What the HUD position's corner cells must know about this picture (`edge_cut::guard`): it goes with the picture.
+     pub guard: edge_cut::Guard,
+ }
+@@ -135,6 +139,8 @@ pub struct Gs {
+     pub ready: std::collections::VecDeque<(u64, Overlay)>,
+     ends_run: u64,
+     lazy: bool,
++    /// Sharp pictures stay on the GPU when it is the window's (`gpu_pic.rs`); only with `lazy`.
++    gpu_pics: bool,
+     /// The last published overlay (unnormalised): what the display buffer shows until the next copy.
+     held: Vec<[f32; 4]>,
+     held_rows: u32,
+@@ -331,12 +337,13 @@ impl Gs {
+             fog: 0,
+             vq: Vec::new(),
+             trx: Trx::default(),
+-            cur: Overlay { w: W, h: H, rows: H, frozen: false, disp: false, px: vec![[0.0, 0.0, 0.0, 1.0]; (W * H) as usize], rgba: Vec::new(), hd: None, guard: Default::default() },
++            cur: Overlay { w: W, h: H, rows: H, frozen: false, disp: false, px: vec![[0.0, 0.0, 0.0, 1.0]; (W * H) as usize], rgba: Vec::new(), hd: None, gpu: None, guard: Default::default() },
+             done: None,
+             pend_o: None,
+             ready: Default::default(),
+             ends_run: 0,
+             lazy: false,
++            gpu_pics: false,
+             held: vec![[0.0, 0.0, 0.0, 1.0]; (W * H) as usize],
+             held_rows: H,
+             dcur: None,
+@@ -396,6 +403,11 @@ impl Gs {
+ 
+     /// [PC] (speed) Lazy readback: a published overlay is collected later (`gpu_finish`, `ready`) while the capture records the
+     /// next job; the caller must not let `ends` pass `pending_tag`.
++    /// [PC] The taker of the overlays can use a picture that stays on the GPU (`Overlay::gpu`).
++    pub fn set_gpu_pictures(&mut self, on: bool) {
++        self.gpu_pics = on;
++    }
++
+     pub fn set_lazy(&mut self, on: bool) {
+         self.lazy = on;
+         if let Some(g) = self.gpu.as_mut() {
+diff --git a/rac-rs/src/engine/gscap/draw.rs b/rac-rs/src/engine/gscap/draw.rs
+index e3ccf8a..fed1c7a 100644
+--- a/rac-rs/src/engine/gscap/draw.rs
++++ b/rac-rs/src/engine/gscap/draw.rs
+@@ -432,7 +432,7 @@ impl Gs {
+             if self.check {
+                 self.check_rgba(&rgba, &self.held, w, rows);
+             }
+-            self.done = Some(Overlay { w, h, rows, frozen, disp, px: Vec::new(), rgba, hd: None, guard });
++            self.done = Some(Overlay { w, h, rows, frozen, disp, px: Vec::new(), rgba, hd: None, gpu: None, guard });
+         }
+         if self.log && std::env::var("ORACLE_GSSEQ").is_ok() {
+             eprintln!("seq publish {}", self.frames + 1);
+@@ -499,7 +499,7 @@ impl Gs {
+         if self.check {
+             self.check_rgba(&rgba, &self.held, w, rows);
+         }
+-        self.done = Some(Overlay { w, h, rows, frozen: false, disp: true, px: Vec::new(), rgba, hd: None, guard });
++        self.done = Some(Overlay { w, h, rows, frozen: false, disp: true, px: Vec::new(), rgba, hd: None, gpu: None, guard });
+         if std::env::var("RAC_GSDISP").is_ok() {
+             eprintln!("gsdisp publish f{}", self.frames);
+         }
+@@ -1475,7 +1475,7 @@ fn overlay_points(vs: &[Vtx], n: usize, ofx: f32, ofy: f32) -> ([(f32, f32); 3],
+ /// The finished main picture taken out of `cur` (a blank overlay of the same size takes its place), with `rows` and the guard measured on
+ /// THIS picture. The blank is the next picture's overlay and must not carry the guard: it would reach the viewer one picture late.
+ fn take_finished(cur: &mut Overlay, rows: u32, guard: super::edge_cut::Guard) -> Overlay {
+-    let blank = Overlay { w: cur.w, h: cur.h, rows: cur.h, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, guard: Default::default() };
++    let blank = Overlay { w: cur.w, h: cur.h, rows: cur.h, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, gpu: None, guard: Default::default() };
+     Overlay { rows, guard, ..std::mem::replace(cur, blank) }
+ }
+ 
+diff --git a/rac-rs/src/engine/gscap/draw/gpu.rs b/rac-rs/src/engine/gscap/draw/gpu.rs
+index 9767944..e8f914b 100644
+--- a/rac-rs/src/engine/gscap/draw/gpu.rs
++++ b/rac-rs/src/engine/gscap/draw/gpu.rs
+@@ -198,6 +198,8 @@ pub(crate) struct Gpu {
+     stage_hd: Option<(u32, u32)>,
+     hd_rb: Option<wgpu::Buffer>,
+     hd_out: Option<(u32, u32, Vec<[u8; 4]>)>,
++    /// The buffers of pictures that stay on the GPU (`gpu_pic.rs`).
++    pics: super::super::gpu_pic::Pool,
+     /// Stage 3: the offscreen 2D target (a render-to-texture scratch the menus draw text and icons into, then composite 1:1 into the
+     /// main buffer) whose prims are drawn again, sharp, into plane `TWIN`. `offs`: the page numbers (fbp) of the CT32 512-wide targets
+     /// drawn into lately; `twin`: the one an overlay prim textured from (learnt there); `twin_ok`: plane `TWIN` holds the target's
+@@ -435,6 +437,7 @@ impl Gpu {
+             stage_hd: None,
+             hd_rb: None,
+             hd_out: None,
++            pics: Default::default(),
+             offs: Vec::new(),
+             twin: None,
+             twin_ok: false,
+@@ -911,10 +914,15 @@ impl Gpu {
+ 
+     /// Runs everything recorded; with `read` (buffer 1 = VRAM or 2 = overlay planes, byte offset) returns that 4 MiB.
+     fn submit(&mut self, read: Option<Rd>) -> Option<Vec<u32>> {
++        self.submit_to(read, None)
++    }
++
++    /// `submit`; `out`: the stage plane's sharp picture goes into this buffer, after the steps (no readback, no wait).
++    fn submit_to(&mut self, read: Option<Rd>, out: Option<&super::super::GpuPic>) -> Option<Vec<u32>> {
+         let t_prep = std::time::Instant::now();
+         self.close();
+         self.since = 0;
+-        if self.steps.is_empty() && read.is_none() {
++        if self.steps.is_empty() && read.is_none() && out.is_none() {
+             return None;
+         }
+         let steps = std::mem::take(&mut self.steps);
+@@ -952,6 +960,9 @@ impl Gpu {
+                 pass.dispatch_workgroups(s.g.0, s.g.1, 1);
+             }
+         }
++        if let Some(p) = out {
++            enc.copy_buffer_to_buffer(&self.bufs[8], HPS * 24, &p.buf, 0, p.w as u64 * p.rows as u64 * 4);
++        }
+         // The sharp HUD's published picture (the stage plane after the planes) goes with the 4 MiB.
+         let hdr = if read.is_some() { self.stage_hd.take().zip(self.hd_rb.as_ref()) } else { None };
+         // [b104 RV3-F2] Only the rows asked for, none when the sharp picture goes along and nobody reads the plane.
+@@ -1229,6 +1240,20 @@ impl Gs {
+                 // [PC] (speed) The readback in flight goes out first (it uses the same buffers); this one is collected by `gpu_finish`.
+                 self.gpu_finish(true);
+                 let g = self.gpu.as_mut().unwrap();
++                // A picture drawn into the display buffer is still read back: `movie_tint` looks at its pixels.
++                let stay = self.gpu_pics && !o.disp && super::gpu_shared::on_window_device();
++                if let Some((w, rows)) = g.stage_hd.filter(|&(w, rows)| stay && super::super::gpu_pic::fits(w, rows)) {
++                    g.stage_hd = None;
++                    let pic = g.pics.get(&g.dev, w, rows);
++                    g.submit_to(None, Some(&pic));
++                    static SAID: std::sync::Once = std::sync::Once::new();
++                    SAID.call_once(|| eprintln!("gscap: sharp HUD {w} x {rows} (frame of {} rows), stays on the GPU", o.rows));
++                    o.gpu = Some(pic);
++                    // Handed over at the submit: the viewer's frame that reads it comes later in the same queue.
++                    self.ready.push_back((self.ends_run + 1, o));
++                    self.prof_add("gpu end job (publish)", t0);
++                    return;
++                }
+                 g.submit(Some(Rd { b: 2, off: STAGE as u64 * PLANE, len: publish_len(o.rows), opt: true }));
+                 self.pend_o = Some((self.ends_run + 1, o));
+                 self.prof_add("gpu end job (publish)", t0);
+@@ -1492,5 +1517,5 @@ impl Gs {
+ 
+ /// Overlay metadata of a publish (`Gs::publish` / `field_end` fill it in; the pixels come from the GPU).
+ pub(crate) fn meta(w: u32, h: u32, rows: u32, frozen: bool, disp: bool, guard: super::super::edge_cut::Guard) -> Overlay {
+-    Overlay { w, h, rows: rows.min(disp_rows()), frozen, disp, px: Vec::new(), rgba: Vec::new(), hd: None, guard }
++    Overlay { w, h, rows: rows.min(disp_rows()), frozen, disp, px: Vec::new(), rgba: Vec::new(), hd: None, gpu: None, guard }
+ }
+diff --git a/rac-rs/src/engine/gscap/draw/guard_tests.rs b/rac-rs/src/engine/gscap/draw/guard_tests.rs
+index 6b2f5c0..c25ae3f 100644
+--- a/rac-rs/src/engine/gscap/draw/guard_tests.rs
++++ b/rac-rs/src/engine/gscap/draw/guard_tests.rs
+@@ -72,7 +72,7 @@ fn a_cpu_field_end_carries_the_guard_of_its_own_picture() {
+ fn the_finished_gpu_picture_gets_the_new_guard_and_the_blank_none() {
+     let prompt = Guard { centre: Some(43.4 / 448.0), ..Default::default() };
+     let before = Guard { centre: Some(0.2), ..Default::default() };
+-    let mut cur = Overlay { w: 512, h: 448, rows: 448, frozen: true, disp: false, px: vec![[1.0; 4]; 3], rgba: Vec::new(), hd: None, guard: Guard::default() };
++    let mut cur = Overlay { w: 512, h: 448, rows: 448, frozen: true, disp: false, px: vec![[1.0; 4]; 3], rgba: Vec::new(), hd: None, gpu: None, guard: Guard::default() };
+     let o = take_finished(&mut cur, 400, prompt);
+     assert_eq!((o.guard, o.rows, o.px.len(), o.frozen), (prompt, 400, 3, true));
+     assert_eq!((cur.guard, cur.rows, cur.px.len(), cur.frozen), (Guard::default(), 448, 0, false));
+diff --git a/rac-rs/src/engine/gscap/rc2.rs b/rac-rs/src/engine/gscap/rc2.rs
+index 63f070f..3299c6e 100644
+--- a/rac-rs/src/engine/gscap/rc2.rs
++++ b/rac-rs/src/engine/gscap/rc2.rs
+@@ -152,7 +152,7 @@ impl Gs {
+             self.gpu_attach();
+         }
+         if draw_ov && self.gpu.is_some() {
+-            let blank = Overlay { w: self.cur.w, h: self.cur.h, rows, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, guard: Default::default() };
++            let blank = Overlay { w: self.cur.w, h: self.cur.h, rows, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, gpu: None, guard: Default::default() };
+             self.gpu_publish(gpu::CUR, blank);
+         }
+         if self.gpu.is_some() {
 diff --git a/rac-rs/src/engine/viewer.rs b/rac-rs/src/engine/viewer.rs
-index bc7331c..4f2983f 100644
+index bc7331c..6484232 100644
 --- a/rac-rs/src/engine/viewer.rs
 +++ b/rac-rs/src/engine/viewer.rs
 @@ -57,6 +57,8 @@ pub mod profile; pub(crate) mod passtime; pub(crate) mod levelstats; pub(crate)
@@ -191,6 +489,17 @@ index bc7331c..4f2983f 100644
  
  pub(crate) mod projection;
  pub mod targets; pub mod scene_msaa; // [PC] lane noaa: the scene's sample count (1 with an upscaler and the MSAA row Off)
+@@ -1333,6 +1335,10 @@ pub struct Gpu {
+ 	pub hud: Vec<Quad>,
+ 	/// Retail mode: the GS overlay texture (width, rows), its bind group (`RETAIL_OV_TEX`) and the persistent staging buffer of its upload (gpu/ovwrite.rs).
+ 	pub retail_ov: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32, Option<wgpu::Buffer>)>,
++	/// [PC] RAC_OV_GPU: the overlay picture on the GPU the next frame copies into `retail_ov` (gscap/gpu_pic.rs), and the one the last
++	/// frame handed over reads: held until the hand-over after it, which waits until that frame was submitted.
++	ov_pic: Option<std::sync::Arc<crate::gscap::GpuPic>>,
++	ov_pic_sent: Option<std::sync::Arc<crate::gscap::GpuPic>>,
+ 	/// The sharp HUD picture laid over `retail_ov` (width, rows; `RETAIL_HD_TEX`); None: only the overlay.
+ 	pub retail_hd: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
+ 	/// The menu art picture (width, rows; `MENU_ART_TEX`, `set_menu_art`); None: no modern page lays one over the world.
 diff --git a/rac-rs/src/engine/viewer/fgen/choice.rs b/rac-rs/src/engine/viewer/fgen/choice.rs
 index b0f5eb7..a60053c 100644
 --- a/rac-rs/src/engine/viewer/fgen/choice.rs
@@ -423,6 +732,112 @@ index 966e845..c982b97 100644
  	mode == Mode::Fsr || mode != Mode::Off && env_forced
  }
  
+diff --git a/rac-rs/src/engine/viewer/gpu/draw.rs b/rac-rs/src/engine/viewer/gpu/draw.rs
+index 1aa6667..9849293 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw.rs
+@@ -75,13 +75,21 @@ struct DrawBufs {
+ impl Gpu {
+ 	pub fn draw(&mut self, cam: &Camera, capture: bool) -> Option<crate::render::Image> {
+ 		crate::viewer::gpu_errors::frame_check(); // [PC] lasting wgpu errors: size options reset, then a main-thread panic (gpu_errors.rs)
++		let sp = super::profile::span("d_settle");
+ 		self.presenter.settle_listed(false); // [PC] ntex: a list past qdefer::LISTED_CAP (frames skipped since the last hand-over) is applied now
++		drop(sp);
++		let sp = super::profile::span("d_ptime");
+ 		super::passtime::frame_begin(&self.device); // [PC] RAC_GPU_PASSES (passtime.rs)
++		drop(sp);
+ 		crate::viewer::scene_msaa::frame_begin(); // [PC] lane noaa: no resolve copy of an earlier frame that stopped early
+ 		{ let _s = super::profile::span("d_swap"); self.swap_repl(); } // [PC] texture packs
+ 		let classic_ready = split::take_ready(); // [PC] split view (split.rs): the Classic half was drawn offscreen first (handler/frame_split.rs)
++		let sp = super::profile::span("d_upbeg");
+ 		self.upscale_begin(cam); // [PC] RAC_UPSCALE_PREP (upscale.rs): cut test, jitter, motion targets
++		drop(sp);
++		let sp = super::profile::span("d_fbuf");
+ 		crate::viewer::framebuf::frame_begin(&self.device); // [PC] lane rcpu: last frame's per-frame buffers back to the pool (framebuf.rs)
++		drop(sp);
+ 		let dc = self.frame_uniforms(cam)?;
+ 		let mut dfx = self.frame_effects(cam, &dc)?;
+ 		let (mut dt, mut warp_hud) = self.frame_target(cam, &dc)?;
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/finish.rs b/rac-rs/src/engine/viewer/gpu/draw/finish.rs
+index 4c6eba6..3a5d634 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/finish.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/finish.rs
+@@ -48,6 +48,7 @@ impl Gpu {
+ 		if self.presenter.defers_finish(&cuts) && (!capture || shot_defer()) {
+ 			let _t = super::profile::span("submit");
+ 			self.presenter.present_frame_enc(cuts, enc, frame);
++			self.ov_pic_handed();
+ 			drop(_t);
+ 			super::profile::lap(super::profile::Phase::Present);
+ 			if !capture {
+@@ -68,6 +69,7 @@ impl Gpu {
+ 			} else {
+ 				self.presenter.present_frame(cuts, cmd, frame);
+ 			}
++			self.ov_pic_handed();
+ 			drop(_t);
+ 			super::profile::lap(super::profile::Phase::Present);
+ 		}
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/prepare.rs b/rac-rs/src/engine/viewer/gpu/draw/prepare.rs
+index 6851184..4b3cc1a 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/prepare.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/prepare.rs
+@@ -176,6 +176,7 @@ impl Gpu {
+ 		let scene = self.scene.as_ref()?;
+ 		let sp_tgt = super::profile::span("e_tgt");
+ 		let mut enc = self.device.create_command_encoder(&Default::default());
++		self.ov_pic_record(&mut enc); // [PC] RAC_OV_GPU: the overlay picture that stayed on the GPU
+ 		if let Some(g) = &scene.tie_gpu {
+ 			g.encode(&mut enc);
+ 		}
+diff --git a/rac-rs/src/engine/viewer/gpu/hud_art.rs b/rac-rs/src/engine/viewer/gpu/hud_art.rs
+index cf3f26f..61cee60 100644
+--- a/rac-rs/src/engine/viewer/gpu/hud_art.rs
++++ b/rac-rs/src/engine/viewer/gpu/hud_art.rs
+@@ -47,10 +47,43 @@ impl Gpu {
+ 		self.write_overlay(&tex, w, rows, px);
+ 	}
+ 
++	/// The overlay as the retail side hands it over: `set_retail_overlay` (`helper`: `_async`), or a picture on the GPU, which the next
++	/// frame copies into the texture (`ov_pic_record`).
++	pub fn set_retail_overlay_pix(&mut self, w: u32, rows: u32, px: crate::gscap::Pix, guard: crate::gscap::edge_cut::guard::Guard, live: bool, helper: bool) {
++		use crate::gscap::Pix;
++		match px {
++			Pix::Cpu(px) if helper => self.set_retail_overlay_async(w, rows, px, guard, live),
++			Pix::Cpu(px) => self.set_retail_overlay(w, rows, &px, guard, live),
++			// A device other than the window's (a window made anew): the last picture stays for this field.
++			Pix::Gpu(p) if p.dev != self.device => {}
++			Pix::Gpu(p) => {
++				self.overlay_texture(w, rows, guard, live);
++				self.ov_pic = Some(p);
++			}
++		}
++	}
++
++	/// Records the copy of a waiting GPU picture into the overlay texture: at the start of a frame's first encoder, outside any pass.
++	/// `ov_pic` stays until the frame is handed over (`ov_pic_handed`): a frame that is dropped before leaves it to the next one.
++	pub(super) fn ov_pic_record(&self, enc: &mut wgpu::CommandEncoder) {
++		let (Some(p), Some(o)) = (&self.ov_pic, &self.retail_ov) else { return };
++		if (o.2, o.3) != (p.w, p.rows) {
++			return;
++		}
++		let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.w * 4), rows_per_image: Some(p.rows) };
++		enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &p.buf, layout }, o.0.as_image_copy(), wgpu::Extent3d { width: p.w, height: p.rows, depth_or_array_layers: 1 });
++	}
++
++	/// The frame that records `ov_pic` was handed over: the frame before it is submitted, so its picture goes back to the capture.
++	pub(super) fn ov_pic_handed(&mut self) {
++		self.ov_pic_sent = self.ov_pic.take();
++	}
++
+ 	/// Takes the guard, (re)creates the overlay texture when the size changed and returns it (a cheap handle clone).
+ 	fn overlay_texture(&mut self, w: u32, rows: u32, guard: crate::gscap::edge_cut::guard::Guard, live: bool) -> wgpu::Texture {
+ 		// A write still on the helper (an earlier frame's) must be staged before the sync path or a new texture goes on.
+ 		ovwrite::join_to(ovwrite::issued());
++		self.ov_pic = None; // older than the picture that comes now
+ 		self.retail_ov_guard.next(guard, (crate::pack::get().is_usa)(), live);
+ 		if !self.retail_ov.as_ref().is_some_and(|o| o.2 == w && o.3 == rows) {
+ 			let tex = self.device.create_texture(&wgpu::TextureDescriptor {
 diff --git a/rac-rs/src/engine/viewer/gpu/renderer.rs b/rac-rs/src/engine/viewer/gpu/renderer.rs
 index ce6df30..978cc59 100644
 --- a/rac-rs/src/engine/viewer/gpu/renderer.rs
@@ -471,7 +886,7 @@ index ce6df30..978cc59 100644
  pub(super) fn frame_latency(backend: wgpu::Backend, env: Option<u32>, wgpu_default: u32) -> u32 {
  	match env {
 diff --git a/rac-rs/src/engine/viewer/gpu/setup.rs b/rac-rs/src/engine/viewer/gpu/setup.rs
-index 26b8f36..96ed425 100644
+index 26b8f36..b411519 100644
 --- a/rac-rs/src/engine/viewer/gpu/setup.rs
 +++ b/rac-rs/src/engine/viewer/gpu/setup.rs
 @@ -12,7 +12,7 @@ impl Gpu {
@@ -483,6 +898,15 @@ index 26b8f36..96ed425 100644
  		// [PC] perf (lane D5b, tiegpu.rs): the tie vertex buffer (64 B x ~3M vertices) is bound as one storage buffer, which needs more than
  		// the 128 MiB default binding size where the adapter offers it (else the path stays off).
  		// [PC] v0.5.2 (#98): the device ladder (device_plan.rs): bindless / the optional features / the storage binding degrade instead of ending the game.
+@@ -266,7 +266,7 @@ impl Gpu {
+ 		let veg = super::pipe_guard::build(&device, super::pipe_guard::Effect::Veg, || super::vegfx::VegFx::new(&device, &ulayout, &tex_layout, config.format, depth_format));
+ 		let presenter = super::presenter::Presenter::new(queue.clone(), ai.vendor);
+ 		let queue = presenter.gated();
+-		let screen = crate::viewer::fgen::present::Screen::open(instance, window.clone(), surface, &adapter, &device, &queue.raw(), &super::rscale::window_config(&config, (win.0, win.1))); /* [PC] fgen/present.rs: wgpu's surface, or our own swapchain (RAC_FG=null, FSR frame generation) */ let mut gpu = Gpu { window, screen, device, queue, presenter, config, pipeline, pipeline_cull, moby_pipelines, moby_cull, shrub_pipelines, clamp_sampler, wrap_samplers, tfrag_pipeline, tfrag_pipeline_lt, tie_pipelines, sky_pipeline, sky_add_pipeline, hud_pipeline, clear_pipeline, pbuf, pbind, preview: None, preview_gold: false, preview_pair: None, preview_worn: None, preview2: None, shop_models: Vec::new(), shop_panel_models: Vec::new(), item_panel, popup_panel, portrait_panel, portrait_shown: false, popup_bolt: None, icon_bolt: None, icon_bolt_sphere: None, popup_bolt_sphere: None, panel_posed: None, metal: MetalDraw::default(), metalenv, props_gpu, bindless, hud_split: None, mods_hidden: false, hud_textures: Vec::new(), nearest, hud: Vec::new(), retail_ov: None, retail_hd: None, menu_art: None, menu_art_anim: Default::default(), ov_depth: None, ubuf, ubind, tex_layout, sampler, depth, msaa, scene: None, lighting: None, reserved_lights: None, fog_live: None, shrub_cap: shrubs::SHRUB_CAP, part_far: crate::prims::PART_FAR, under_flag: false, under_surf: None, under, points: [[0.0; 4]; 16], table: [None; 8], moby_dyn: Vec::new(), hero_placed: (gameplay::SPAWN_AMBIENT, 0), hero_env: gameplay::placed_env(gameplay::SPAWN_AMBIENT, 0), scene_actor_light: None, marker_v: None, prop_v: None, class_uv: HashMap::new(), marker_ghosts: [None; 5], marker_loose: [None; 3], hero_gens: (0, 0), marker_bomb: None, marker_light: None, part_pipelines, strip_pipeline, pool_pipeline, pool_add_pipeline, part_tex: None, part_verts: BTreeMap::new(), layer_fx: Default::default(), line_pipeline, line_verts: Vec::new(), part_defs: Vec::new(), fx_meshes: HashMap::new(), fx_tex: HashMap::new(), orig_gpu: Default::default(), fx_quads: Vec::new(), water_quads: Vec::new(), strip_draws: Vec::new(), pool_draws: Vec::new(), ocean_pipeline, ocean_tex: None, ocean_draws: Vec::new(), ocean_rgba: Vec::new(), ocean_frame: None, ocean_level_fog: false, ocean_fog: None, ocean_g_pipeline, ocean_ram: Vec::new(), warp_fx: None, movie, hero_tint_out: None, depth_format, shadow, volume_buf: None, volume_counts: (0, 0), marker_tilt: [0.0; 2], marker_fur_off: false, post, volfog, volsmoke, volclouds, waterfx, fur: Default::default(), ach_icons: Default::default(), mirror, bed, partfx, firefx: Default::default(), wfx: Default::default(), groundfx: Default::default(), lavafx: Default::default(), veg, level: usize::MAX, modern_ok: false, sun, ship_fight: false, hud_place: None, retail_ov_guard: Default::default(), reshade: Default::default(), rscale: Default::default(), upscale: Default::default(), ui_gpu: Default::default() }; gpu.upscale_probe(); /* [PC] upscale.rs: which upscalers run here, before any menu opens */ gpu.rscale_plan(win); gpu.ui_gpu.warm(&gpu.device, gpu.config.format); gpu.warm_menu_art_anim(); /* [PC] menu_art_anim.rs: the animated painting's pipeline, guarded; refused = plain painting */ /* [PC] modern menu pipelines (ui/gpu.rs): built and validated now, so a driver refusal is known before any menu opens */
++		let screen = crate::viewer::fgen::present::Screen::open(instance, window.clone(), surface, &adapter, &device, &queue.raw(), &super::rscale::window_config(&config, (win.0, win.1))); /* [PC] fgen/present.rs: wgpu's surface, or our own swapchain (RAC_FG=null, FSR frame generation) */ let mut gpu = Gpu { window, screen, device, queue, presenter, config, pipeline, pipeline_cull, moby_pipelines, moby_cull, shrub_pipelines, clamp_sampler, wrap_samplers, tfrag_pipeline, tfrag_pipeline_lt, tie_pipelines, sky_pipeline, sky_add_pipeline, hud_pipeline, clear_pipeline, pbuf, pbind, preview: None, preview_gold: false, preview_pair: None, preview_worn: None, preview2: None, shop_models: Vec::new(), shop_panel_models: Vec::new(), item_panel, popup_panel, portrait_panel, portrait_shown: false, popup_bolt: None, icon_bolt: None, icon_bolt_sphere: None, popup_bolt_sphere: None, panel_posed: None, metal: MetalDraw::default(), metalenv, props_gpu, bindless, hud_split: None, mods_hidden: false, hud_textures: Vec::new(), nearest, hud: Vec::new(), retail_ov: None, ov_pic: None, ov_pic_sent: None, retail_hd: None, menu_art: None, menu_art_anim: Default::default(), ov_depth: None, ubuf, ubind, tex_layout, sampler, depth, msaa, scene: None, lighting: None, reserved_lights: None, fog_live: None, shrub_cap: shrubs::SHRUB_CAP, part_far: crate::prims::PART_FAR, under_flag: false, under_surf: None, under, points: [[0.0; 4]; 16], table: [None; 8], moby_dyn: Vec::new(), hero_placed: (gameplay::SPAWN_AMBIENT, 0), hero_env: gameplay::placed_env(gameplay::SPAWN_AMBIENT, 0), scene_actor_light: None, marker_v: None, prop_v: None, class_uv: HashMap::new(), marker_ghosts: [None; 5], marker_loose: [None; 3], hero_gens: (0, 0), marker_bomb: None, marker_light: None, part_pipelines, strip_pipeline, pool_pipeline, pool_add_pipeline, part_tex: None, part_verts: BTreeMap::new(), layer_fx: Default::default(), line_pipeline, line_verts: Vec::new(), part_defs: Vec::new(), fx_meshes: HashMap::new(), fx_tex: HashMap::new(), orig_gpu: Default::default(), fx_quads: Vec::new(), water_quads: Vec::new(), strip_draws: Vec::new(), pool_draws: Vec::new(), ocean_pipeline, ocean_tex: None, ocean_draws: Vec::new(), ocean_rgba: Vec::new(), ocean_frame: None, ocean_level_fog: false, ocean_fog: None, ocean_g_pipeline, ocean_ram: Vec::new(), warp_fx: None, movie, hero_tint_out: None, depth_format, shadow, volume_buf: None, volume_counts: (0, 0), marker_tilt: [0.0; 2], marker_fur_off: false, post, volfog, volsmoke, volclouds, waterfx, fur: Default::default(), ach_icons: Default::default(), mirror, bed, partfx, firefx: Default::default(), wfx: Default::default(), groundfx: Default::default(), lavafx: Default::default(), veg, level: usize::MAX, modern_ok: false, sun, ship_fight: false, hud_place: None, retail_ov_guard: Default::default(), reshade: Default::default(), rscale: Default::default(), upscale: Default::default(), ui_gpu: Default::default() }; gpu.upscale_probe(); /* [PC] upscale.rs: which upscalers run here, before any menu opens */ gpu.rscale_plan(win); gpu.ui_gpu.warm(&gpu.device, gpu.config.format); gpu.warm_menu_art_anim(); /* [PC] menu_art_anim.rs: the animated painting's pipeline, guarded; refused = plain painting */ /* [PC] modern menu pipelines (ui/gpu.rs): built and validated now, so a driver refusal is known before any menu opens */
+ 		let font = gpu.upload(Some(&overlay::font_texture()), &gpu.nearest);
+ 		gpu.hud_textures.push(font);
+ 		// prog2 maps each sprite's full texture (decomp/notes/particles.md "Draw size"); this soft disc is only
 @@ -329,4 +329,4 @@ pub(super) fn present_mode(supported: &[wgpu::PresentMode], vsync: bool, named:
  	};
  	named.into_iter().chain([Mailbox, Immediate]).find(|m| supported.contains(m)).unwrap_or(Fifo)
@@ -507,18 +931,42 @@ index e2ddc90..cd72352 100644
  
  // What the camera saw last frame straight along direction r (the scene "at infinity" that way: a far wall, the sky through a
 diff --git a/rac-rs/src/engine/viewer/pace.rs b/rac-rs/src/engine/viewer/pace.rs
-index 65b0bae..debcdba 100644
+index 65b0bae..1c71563 100644
 --- a/rac-rs/src/engine/viewer/pace.rs
 +++ b/rac-rs/src/engine/viewer/pace.rs
-@@ -92,6 +92,7 @@ impl Pace {
+@@ -92,9 +92,30 @@ impl Pace {
  			self.made_for = made_for;
  			self.checked = Some(now);
  			let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60000);
 +			REFRESH.store(mhz.max(1000), std::sync::atomic::Ordering::Relaxed);
  			let hz = (mhz + 500) / 1000;
  			(crate::pack::get().note_refresh)(hz);
- 			self.period = period_for(real_cap(limit_hz(self.env, made_for.0, hz), made_for.3), mhz, fifo, lockstep);
-@@ -113,6 +114,14 @@ impl Pace {
+-			self.period = period_for(real_cap(limit_hz(self.env, made_for.0, hz), made_for.3), mhz, fifo, lockstep);
++			let limit = limit_hz(self.env, made_for.0, hz);
++			// [PS5] The limit counts the frames the game draws, as far as the display shows all that generation makes of them: with the row
++			// at 60 on a 120 Hz display generation would halve the drawn frames to 30 and only fill them up to 60 again.
++			let real = if cfg!(target_vendor = "sie") && limit != 0 { limit.min(real_cap(hz, made_for.3)) } else { real_cap(limit, made_for.3) };
++			// Left at Display, a 120 Hz screen gets 60 drawn frames of two refreshes each: between 60 and 120 a frame stayed for two or three
++			// in no order. With 120 or Off the player asks for every frame there is.
++			#[cfg(target_vendor = "sie")]
++			let real = {
++				unsafe extern "C" {
++					fn wsi_videoout_set_flip_rate(rate: i32) -> i32;
++				}
++				let even = made_for.3 <= 1 && hz >= 100 && self.env.is_none() && matches!(made_for.0, 0 | 60);
++				// SAFETY: a call into the driver, which locks what it touches.
++				let r = unsafe { wsi_videoout_set_flip_rate(even as i32) };
++				if r != 0 {
++					eprintln!("pace: flip rate {}: {r:#x}", even as i32);
++				}
++				if made_for.3 <= 1 && even { 60 } else { real }
++			};
++			self.period = period_for(real, mhz, fifo, lockstep);
++			eprintln!("pace: limit {limit}, display {hz} Hz, {} shown a frame: {real} drawn a second at most", made_for.3);
+ 		}
+ 		let Some(period) = self.period else {
+ 			self.next = None;
+@@ -113,6 +134,14 @@ impl Pace {
  	}
  }
  
@@ -533,6 +981,172 @@ index 65b0bae..debcdba 100644
  #[cfg(test)]
  mod tests {
  	use super::*;
+diff --git a/rac-rs/src/engine/viewer/passtime.rs b/rac-rs/src/engine/viewer/passtime.rs
+index cf31170..0240290 100644
+--- a/rac-rs/src/engine/viewer/passtime.rs
++++ b/rac-rs/src/engine/viewer/passtime.rs
+@@ -25,6 +25,8 @@ enum Slot {
+ 	/// The frame's resolve + copy is encoded; (frame number, pass count, labels, pre-pass mode `MODE_*`).
+ 	Encoded(u64, u32, Vec<&'static str>, u8),
+ 	Mapping(u32, Vec<&'static str>, u8),
++	/// The reader thread copies the readings out; the buffer is still mapped.
++	Reading,
+ }
+ 
+ struct Timer {
+@@ -235,8 +237,8 @@ pub(super) fn lap_with(pass: &mut wgpu::RenderPass<'_>, name: impl FnOnce() -> S
+ 	}
+ }
+ 
+-/// Start of a frame's encoding: forgets the stamps of a frame that was never finished, maps the readings that are old enough and
+-/// prints the table when due.
++/// Start of a frame's encoding: forgets the stamps of a frame that was never finished and wakes the reader (`read_back`). Nothing here
++/// touches the device: a map or a poll waits for wgpu's queue locks, which other threads hold through whole submits and presents.
+ pub(super) fn frame_begin(device: &wgpu::Device) {
+ 	super::levelstats::frame_begin(device); // [probe] RAC_LEVEL_STATS (levelstats.rs)
+ 	let Some(t) = timer() else { return };
+@@ -245,46 +247,78 @@ pub(super) fn frame_begin(device: &wgpu::Device) {
+ 	if let Ok(mut l) = t.labels.lock() {
+ 		l.clear();
+ 	}
+-	let Ok(mut st) = t.state.lock() else { return };
+-	st.frame += 1;
+-	let frame = st.frame;
+-	for k in 0..RING {
+-		match std::mem::replace(&mut st.slots[k], Slot::Free) {
+-			Slot::Encoded(f, n, labels, mode) if frame >= f + LAG => {
+-				let ready = st.ready[k].clone();
+-				ready.store(0, Ordering::Relaxed);
+-				t.read[k].slice(..).map_async(wgpu::MapMode::Read, move |r| ready.store(if r.is_ok() { 1 } else { 2 }, Ordering::Relaxed));
+-				st.slots[k] = Slot::Mapping(n, labels, mode);
++	if let Ok(mut st) = t.state.lock() {
++		st.frame += 1;
++	}
++	static READER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
++	let reader = READER.get_or_init(|| {
++		let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
++		let device = device.clone();
++		let run = move || {
++			while rx.recv().is_ok() {
++				read_back(&device, t);
++			}
++		};
++		std::thread::Builder::new().name("pass time".into()).spawn(run).ok().map(|_| tx)
++	});
++	if let Some(tx) = reader {
++		let _ = tx.try_send(()); // full: the reader is behind and looks again anyway
++	}
++}
++
++/// On the reader thread: maps the readings that are old enough, takes the ones that are there, prints the table when due. The state's
++/// lock is never held over a call into wgpu or a print (the render thread takes it every frame).
++fn read_back(device: &wgpu::Device, t: &Timer) {
++	let mut ask = Vec::new();
++	{
++		let Ok(mut st) = t.state.lock() else { return };
++		let frame = st.frame;
++		for k in 0..RING {
++			match std::mem::replace(&mut st.slots[k], Slot::Free) {
++				Slot::Encoded(f, n, labels, mode) if frame >= f + LAG => {
++					st.ready[k].store(0, Ordering::Relaxed);
++					ask.push((k, st.ready[k].clone()));
++					st.slots[k] = Slot::Mapping(n, labels, mode);
++				}
++				s => st.slots[k] = s,
+ 			}
+-			s => st.slots[k] = s,
+ 		}
+ 	}
++	for (k, ready) in ask {
++		t.read[k].slice(..).map_async(wgpu::MapMode::Read, move |r| ready.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
++	}
+ 	device.poll(wgpu::PollType::Poll).ok();
+ 	for k in 0..RING {
+-		if !matches!(st.slots[k], Slot::Mapping(..)) {
+-			continue;
+-		}
+-		let Slot::Mapping(n, labels, mode) = std::mem::replace(&mut st.slots[k], Slot::Free) else { continue };
+-		match st.ready[k].load(Ordering::Relaxed) {
+-			1 => {}
+-			2 => continue, // a failed map (device loss): the slot stays Free, no reading
+-			_ => {
+-				st.slots[k] = Slot::Mapping(n, labels, mode);
++		let (n, labels, mode) = {
++			let Ok(mut st) = t.state.lock() else { return };
++			if !matches!(st.slots[k], Slot::Mapping(..)) {
+ 				continue;
+ 			}
+-		}
+-		{
+-			let Ok(data) = t.read[k].slice(..).get_mapped_range() else {
+-				t.read[k].unmap();
++			let ready = st.ready[k].load(Ordering::Acquire);
++			if ready == 0 {
+ 				continue;
+-			};
+-			let v: &[u64] = bytemuck::cast_slice(&data);
+-			take(&mut st, t.period, v, n as usize, &labels, mode, t.level_only);
+-		}
++			}
++			// `Reading` keeps the slot from the render thread until the buffer is unmapped. A failed map (2, device loss) frees it unread.
++			let next = if ready == 1 { Slot::Reading } else { Slot::Free };
++			match std::mem::replace(&mut st.slots[k], next) {
++				Slot::Mapping(n, labels, mode) if ready == 1 => (n, labels, mode),
++				_ => continue,
++			}
++		};
++		let v: Option<Vec<u64>> = t.read[k].slice(..).get_mapped_range().ok().map(|d| bytemuck::cast_slice(&d).to_vec());
+ 		t.read[k].unmap();
++		let Ok(mut st) = t.state.lock() else { return };
++		if let Some(v) = v {
++			take(&mut st, t.period, &v, n as usize, &labels, mode, t.level_only);
++		}
++		st.slots[k] = Slot::Free;
+ 	}
+-	if st.frames >= st.every {
+-		print_table(&mut st);
++	let table = {
++		let Ok(mut st) = t.state.lock() else { return };
++		(st.frames >= st.every).then(|| print_table(&mut st))
++	};
++	if let Some(s) = table {
++		eprintln!("{s}");
+ 	}
+ }
+ 
+@@ -412,26 +446,28 @@ fn merge_mode(cur: u8, m: u8) -> u8 {
+ 	if cur == MODE_NONE || cur == m { m } else { MODE_MIXED }
+ }
+ 
+-fn print_table(st: &mut State) {
++/// The table as text; the sums start again.
++fn print_table(st: &mut State) -> String {
+ 	let n = st.frames.max(1) as f64;
+ 	let mut rows: Vec<_> = st.sum.iter().collect();
+ 	rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+ 	let body: Vec<String> = rows.iter().map(|(l, (ms, c))| format!("{l} {:.3} ({:.1})", ms / n, *c as f64 / n)).collect();
+ 	let step = if st.step.1 > 0 { st.step.0 / st.step.1 as f64 } else { 0.0 };
+-	eprintln!("gpupass: {} frames | {} | sum {:.3} ms, span {:.3} ms, interval {:.3} ms", st.frames, body.join(" | "), st.total / n, st.span / n, step);
++	let mut out = format!("gpupass: {} frames | {} | sum {:.3} ms, span {:.3} ms, interval {:.3} ms", st.frames, body.join(" | "), st.total / n, st.span / n, step);
+ 	st.step = (0.0, 0);
+ 	let mut gaps: Vec<_> = st.gaps.iter().collect();
+ 	gaps.sort_by(|a, b| b.1.total_cmp(a.1));
+ 	let gaps: Vec<String> = gaps.iter().map(|(l, ms)| format!("{l} {:.3}", **ms / n)).collect();
+-	eprintln!("gpugap: after pass | {} | total {:.3} ms", gaps.join(" | "), st.gaps.values().sum::<f64>() / n);
++	out += &format!("\ngpugap: after pass | {} | total {:.3} ms", gaps.join(" | "), st.gaps.values().sum::<f64>() / n);
+ 	if order_on() {
+-		eprintln!("gpuorder: {}", last_order().lock().unwrap_or_else(|e| e.into_inner()));
++		out += &format!("\ngpuorder: {}", last_order().lock().unwrap_or_else(|e| e.into_inner()));
+ 	}
+ 	st.gaps.clear();
+ 	st.sum.clear();
+ 	st.frames = 0;
+ 	st.total = 0.0;
+ 	st.span = 0.0;
++	out
+ }
+ 
+ /// [PC] lane gspeed: RAC_GPU_ORDER=1 (with RAC_GPU_PASSES) adds a `gpuorder:` line to each table: the last frame's passes in GPU
 diff --git a/rac-rs/src/engine/viewer/scene_msaa.rs b/rac-rs/src/engine/viewer/scene_msaa.rs
 index dbe9f9b..4b601cc 100644
 --- a/rac-rs/src/engine/viewer/scene_msaa.rs
@@ -759,6 +1373,103 @@ index 5a9a14d..d80cf03 100644
  	// `rac-rs omni-host-abi`: one line about the mod loader interface, then exit (the launcher asks before it updates the loader). Before anything starts.
  	if omni::hostabi::asked(&args) {
  		return ExitCode::SUCCESS;
+diff --git a/rac-rs/src/rac1/host/front_mirror.rs b/rac-rs/src/rac1/host/front_mirror.rs
+index 7b28e93..cf07785 100644
+--- a/rac-rs/src/rac1/host/front_mirror.rs
++++ b/rac-rs/src/rac1/host/front_mirror.rs
+@@ -186,7 +186,7 @@ impl App {
+ 		if let Some(r) = self.retail.as_mut() {
+ 			if r.front_ram().is_some_and(|f| f.dialog.mode == 6) {
+ 				if let (Some((w, rows, px, guard)), Some(g)) = (r.take_overlay(), self.gpu.as_mut()) {
+-					g.set_retail_overlay(w, rows, &px, guard, false);
++					g.set_retail_overlay_pix(w, rows, px, guard, false, false);
+ 					self.fm_ov = true;
+ 				}
+ 			} else {
+diff --git a/rac-rs/src/rac1/host/handler/frame_render.rs b/rac-rs/src/rac1/host/handler/frame_render.rs
+index e9a5ef1..787dc18 100644
+--- a/rac-rs/src/rac1/host/handler/frame_render.rs
++++ b/rac-rs/src/rac1/host/handler/frame_render.rs
+@@ -23,8 +23,9 @@ impl App {
+ 					if let Some(f) = r.take_gsfull_frame() {
+ 						g.set_retail_overlay(f.w, f.h, bytemuck::cast_slice(&f.rgba), Default::default(), false);
+ 					}
+-				} else if let Some((w, rows, px, guard)) = r.take_overlay() {
+-					g.set_retail_overlay_async(w, rows, px, guard, hud_place::live(r));
++				} else if let Some((w, rows, px, guard)) = { let _s = profile::span("r_ovtake"); r.take_overlay() } {
++					let _s = profile::span("r_ovset");
++					g.set_retail_overlay_pix(w, rows, px, guard, hud_place::live(r), true);
+ 				}
+ 				g.hud.clear(); crate::host::hudart::glyphtex::refresh(g);
+ 				g.hud_split = None;
+@@ -209,7 +210,7 @@ impl App {
+ 			// --shot: let a few frames settle, save one, quit.
+ 			let diag_shot = rac_engine::diag::shot_due(); let capture = self.shot.as_ref().is_some_and(|s| s.1 == 0) || diag_shot; // [PC] RAC_DIAG: the mark key's picture
+ 			// While the switch waits for the prefetch (`switch_hold`) the frame still draws: the world is black then (above), no stale picture stays up.
+-			let ly_img = { let c = drawn_cam.as_ref().unwrap_or(&self.cam); super::frame_split::run(g, self.game.as_ref(), &self.smooth, &self.fx_skins.born, &self.debris, f, c); g.draw(c, capture) }; let ly_img = if diag_shot && self.shot.as_ref().is_none_or(|s| s.1 != 0) { rac_engine::diag::shot(ly_img); None } else { ly_img };
++			let ly_img = { let c = drawn_cam.as_ref().unwrap_or(&self.cam); { let _s = profile::span("r_split"); super::frame_split::run(g, self.game.as_ref(), &self.smooth, &self.fx_skins.born, &self.debris, f, c); } g.draw(c, capture) }; let ly_img = if diag_shot && self.shot.as_ref().is_none_or(|s| s.1 != 0) { rac_engine::diag::shot(ly_img); None } else { ly_img };
+ 			let mut taken = false; // RAC_TEST_SUB (test_clock.rs): this frame was captured
+ 			if let Some(img) = ly_img.filter(|_| capture) {
+ 				let path = &self.shot.as_ref().unwrap().0;
+diff --git a/rac-rs/src/rac1/retail.rs b/rac-rs/src/rac1/retail.rs
+index 8c8ba86..d126adb 100644
+--- a/rac-rs/src/rac1/retail.rs
++++ b/rac-rs/src/rac1/retail.rs
+@@ -239,7 +239,7 @@ pub mod warp;
+ /// The deferred `Capture::take` of one field: waits for the capture thread to finish the field's jobs, then gives the overlay as
+ /// (width, rows, RGBA8, `disp`, `HudGuard`). The overlays are tagged by the capture thread's field-end count, so taking later (on the main
+ /// thread, after the worker already runs the next field) gives the same overlay as taking at the field's end.
+-pub struct OvLate(Box<dyn FnOnce() -> Option<(u32, u32, Vec<[u8; 4]>, bool, HudGuard)> + Send>);
++pub struct OvLate(Box<dyn FnOnce() -> Option<(u32, u32, gscap::Pix, bool, HudGuard)> + Send>);
+ 
+ /// The click latch of the left (0, Circle) and middle (1, Triangle) mouse buttons: fields each still counts as held.
+ #[derive(Default)]
+diff --git a/rac-rs/src/rac1/retail/capture.rs b/rac-rs/src/rac1/retail/capture.rs
+index ceb5a4b..124eccb 100644
+--- a/rac-rs/src/rac1/retail/capture.rs
++++ b/rac-rs/src/rac1/retail/capture.rs
+@@ -63,6 +63,9 @@ const GS_WAIT_MS: u128 = 500;
+ /// The size of the picture `ov_px` hands over: the sharp HUD's (lane G: the GPU capture drew the overlay again at the window's
+ /// resolution) or the 512-wide overlay's. Asked before `ov_px`, which takes the pixels.
+ pub(super) fn ov_dims(o: &gscap::Overlay) -> (u32, u32) {
++	if let Some(g) = &o.gpu {
++		return (g.w, g.rows);
++	}
+ 	o.hd.as_ref().map_or((o.w, o.rows), |h| (h.w, h.rows))
+ }
+ 
+@@ -104,6 +107,14 @@ pub fn ui_sharp(window_h: u32) -> bool {
+ 	!off && pcext::hud_sharp_now() && window_h as f32 >= 448.0 * gscap::HD_MIN_PX_PER_ROW
+ }
+ 
++/// An overlay's pixels: `ov_px`, or the picture that stayed on the GPU.
++pub(super) fn ov_pix(o: &mut gscap::Overlay) -> gscap::Pix {
++	match o.gpu.take() {
++		Some(g) => gscap::Pix::Gpu(g),
++		None => gscap::Pix::Cpu(ov_px(o)),
++	}
++}
++
+ /// An overlay's pixels as RGBA8.
+ pub(super) fn ov_px(o: &mut gscap::Overlay) -> Vec<[u8; 4]> {
+ 	if let Some(h) = o.hd.take() {
+@@ -176,6 +187,7 @@ pub(super) fn capture_gs_vram(m: &mut ee_oracle::Machine, vram: Vec<u8>, vu_dir:
+ 			// (END jobs whose overlays are all out) waits for it. RAC_GS_ASYNC=0 switches it off.
+ 			let lazy = std::env::var("RAC_GS_ASYNC").map(|v| v != "0").unwrap_or(true);
+ 			g.set_lazy(lazy);
++			g.set_gpu_pictures(lazy && gscap::pictures_on_gpu());
+ 			let mut ends_seen = 0u64;
+ 			let mut put = |tag: u64, mut o: gscap::Overlay| {
+ 				if ovhash {
+@@ -327,7 +339,7 @@ mod late_tests {
+ 	use super::*;
+ 
+ 	fn ov(field: u64) -> gscap::Overlay {
+-		gscap::Overlay { w: field as u32, h: 0, rows: 0, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, guard: Default::default() }
++		gscap::Overlay { w: field as u32, h: 0, rows: 0, frozen: false, disp: false, px: Vec::new(), rgba: Vec::new(), hd: None, gpu: None, guard: Default::default() }
+ 	}
+ 
+ 	/// A take at the field's end (front end) while the deferred take of an older field has not run yet gives what it gives after it.
 diff --git a/rac-rs/src/rac1/retail/menu_model/view.rs b/rac-rs/src/rac1/retail/menu_model/view.rs
 index 03eff4a..644a3b7 100644
 --- a/rac-rs/src/rac1/retail/menu_model/view.rs
@@ -775,6 +1486,96 @@ index 03eff4a..644a3b7 100644
  			Some(SlotView {
  				level,
  				name: kept(slot_planet_name(level, english, text), level),
+diff --git a/rac-rs/src/rac1/retail/mouse_lists_test.rs b/rac-rs/src/rac1/retail/mouse_lists_test.rs
+index 205beec..94abf15 100644
+--- a/rac-rs/src/rac1/retail/mouse_lists_test.rs
++++ b/rac-rs/src/rac1/retail/mouse_lists_test.rs
+@@ -13,7 +13,7 @@ use super::mouse_menu::{Item, Kind, MenuSnap, Target};
+ use super::*;
+ use winit::keyboard::KeyCode as K;
+ 
+-type Ov<G> = Option<(u32, u32, Vec<[u8; 4]>, G)>;
++type Ov<G> = Option<(u32, u32, crate::retail::gscap::Pix, G)>;
+ 
+ fn pump(r: &mut Retail, n: u32) {
+ 	for _ in 0..n {
+diff --git a/rac-rs/src/rac1/retail/present.rs b/rac-rs/src/rac1/retail/present.rs
+index 455e0d5..0f6a618 100644
+--- a/rac-rs/src/rac1/retail/present.rs
++++ b/rac-rs/src/rac1/retail/present.rs
+@@ -156,7 +156,7 @@ impl Retail {
+ 	}
+ 
+ 	/// The overlay picture with the guard that was measured on it (`HudGuard`: what the HUD position's corner cells must know).
+-	pub fn take_overlay(&mut self) -> Option<(u32, u32, Vec<[u8; 4]>, HudGuard)> {
++	pub fn take_overlay(&mut self) -> Option<(u32, u32, gscap::Pix, HudGuard)> {
+ 		self.resolve_ov();
+ 		self.snap.ov.take()
+ 	}
+diff --git a/rac-rs/src/rac1/retail/snapshot.rs b/rac-rs/src/rac1/retail/snapshot.rs
+index a41d9c7..bda3157 100644
+--- a/rac-rs/src/rac1/retail/snapshot.rs
++++ b/rac-rs/src/rac1/retail/snapshot.rs
+@@ -101,7 +101,7 @@ pub struct Snap {
+ 	pub(super) sound: SndBatch,
+ 	/// The retail GS overlay finished since the last field (oracle gs.rs): (width, rows, RGBA8 with rgb = the
+ 	/// premultiplied colour and a = how much of rac-rs's scene shows through).
+-	pub(super) ov: Option<(u32, u32, Vec<[u8; 4]>, HudGuard)>,
++	pub(super) ov: Option<(u32, u32, gscap::Pix, HudGuard)>,
+ 	/// `ov` was drawn into the display buffer on a no-present field (gscap `Overlay::disp`): it covers what the
+ 	/// display showed, a held movie picture too.
+ 	pub(super) ov_disp: bool,
+diff --git a/rac-rs/src/rac1/retail/tick.rs b/rac-rs/src/rac1/retail/tick.rs
+index 044b7a8..b402a08 100644
+--- a/rac-rs/src/rac1/retail/tick.rs
++++ b/rac-rs/src/rac1/retail/tick.rs
+@@ -289,10 +289,13 @@ impl Retail {
+ 			return 1;
+ 		}
+ 		let f = disc::field_dt() * 1000.0;
+-		let up = ((self.frame_avg / f).ceil() as u32).clamp(1, 3);
++		// [PS5] Never below 2 in the world views: a frame just over a field raises it to 2 and one just under lets it fall to 1 again only
++		// at 80 %, so the player got either depth by chance, and at 1 the frame waits for the whole field.
++		let min = if cfg!(target_vendor = "sie") { 2 } else { 1 };
++		let up = ((self.frame_avg / f).ceil() as u32).clamp(min, 3);
+ 		if up > self.ahead {
+ 			self.ahead = up;
+-		} else if self.ahead > 1 && self.frame_avg < (self.ahead - 1) as f32 * f * 0.8 {
++		} else if self.ahead > min && self.frame_avg < (self.ahead - 1) as f32 * f * 0.8 {
+ 			self.ahead -= 1;
+ 		}
+ 		self.ahead
+diff --git a/rac-rs/src/rac1/retail/worker/field_snap.rs b/rac-rs/src/rac1/retail/worker/field_snap.rs
+index 0b6c8ac..db87ffe 100644
+--- a/rac-rs/src/rac1/retail/worker/field_snap.rs
++++ b/rac-rs/src/rac1/retail/worker/field_snap.rs
+@@ -160,7 +160,7 @@ impl Worker {
+ 				let _done = done;
+ 				h.take(f, ov_delay).map(|mut o| {
+ 					let (w, rows) = ov_dims(&o);
+-					(w, rows, ov_px(&mut o), o.disp, o.guard)
++					(w, rows, ov_pix(&mut o), o.disp, o.guard)
+ 				})
+ 			})));
+ 		}
+@@ -168,7 +168,7 @@ impl Worker {
+ 		wperf.lap(7);
+ 		if let Some(mut o) = taken.filter(|_| (!front && !booting) || full_on) {
+ 			let (ow, orows) = ov_dims(&o);
+-			let px = ov_px(&mut o);
++			let px = ov_pix(&mut o);
+ 			// RAC_RETAIL_OVLOG=1: one line per overlay (the field it arrived in, FNV of its pixels): does the menu change?
+ 			let h = if ov_log {
+ 				px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| (h ^ u32::from_le_bytes(*p) as u64).wrapping_mul(0x0100_0000_01b3))
+@@ -181,7 +181,7 @@ impl Worker {
+ 			if let Some(path) = { static D: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new(); D.get_or_init(|| std::env::var("RAC_RETAIL_OVDUMP").ok()) } {
+ 				let mut f = format!("P6 {} {} 255
+ ", ow, orows).into_bytes();
+-				for p in &px {
++				for p in px.iter() {
+ 					let p: &[u8; 4] = p;
+ 					f.extend(p[..3].iter().zip([0.25f32, 0.25, 0.25]).map(|(c, _)| (*c as f32 + p[3] as f32 * 0.3) as u8));
+ 				}
 diff --git a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs b/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs
 index 1775875..5ae4929 100644
 --- a/rac-rs/vendor/wgpu-hal/src/vulkan/instance.rs

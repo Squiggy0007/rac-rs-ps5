@@ -2,7 +2,7 @@
 
 A **personal, unofficial build** of [RAC-RS](https://github.com/AsobiCodes/rac-rs) for jailbroken PS5 consoles. It is not made, supported or endorsed by RAC-RS's authors. Please don't send them problems with this build: open an issue here.
 
-**No game is included.** You need your own disc image of Ratchet & Clank (2002, United States, SCUS-97199). Nothing from the disc is in this repository or in the app, and no PC is needed: the console builds the game's code from your disc image each time the game starts.
+**No game is included.** You need your own disc images: Ratchet & Clank (2002, United States, SCUS-97199) and, for Going Commando, its United States disc v2.00 (SCUS-97268). Nothing from the disc is in this repository or in the app, and no PC is needed: the console builds the game's code from your disc image each time the game starts.
 
 ## Install
 

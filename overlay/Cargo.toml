@@ -5,7 +5,7 @@
 [workspace]
 # Since the engine split (v0.5.0) the game is the crates rac-formats, rac-engine, rac1 (+ rac_ngx_abi, the DLSS bridge ABI) next to rac-rs itself;
 # path dependencies inside the root are members anyway, they are listed to be explicit. R&C2 (crates/rac2, exe_rc2) is not part of the release.
-members = ["ps5", "jit", "rac-rs", "rac-rs/exe", "rac-rs/crates/formats", "rac-rs/crates/engine", "rac-rs/crates/rac1", "rac-rs/crates/ngx_abi"]
+members = ["ps5", "jit", "rac-rs", "rac-rs/exe", "rac-rs/crates/formats", "rac-rs/crates/engine", "rac-rs/crates/rac1", "rac-rs/crates/rac2", "rac-rs/crates/ngx_abi"]
 default-members = ["ps5", "jit", "rac-rs", "rac-rs/exe"]
 resolver = "3"
 

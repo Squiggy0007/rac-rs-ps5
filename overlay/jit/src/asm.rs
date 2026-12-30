@@ -55,7 +55,7 @@ impl Asm {
         }
     }
     /// ModRM for `reg, [base + disp]`; base is not SP / R12.
-    fn mem(&mut self, r: u8, base: u8, d: i32) {
+    pub fn mem(&mut self, r: u8, base: u8, d: i32) {
         debug_assert!(base & 7 != 4);
         if (-128..128).contains(&d) {
             self.u8(0x40 | (r & 7) << 3 | base & 7);
@@ -261,7 +261,7 @@ impl Asm {
     pub fn at(&self) -> usize {
         self.b.len()
     }
-    fn dist(&mut self, l: &mut Label) {
+    pub fn dist(&mut self, l: &mut Label) {
         let p = self.at();
         match l.at {
             Some(t) => self.u32((t as i64 - (p as i64 + 4)) as u32),

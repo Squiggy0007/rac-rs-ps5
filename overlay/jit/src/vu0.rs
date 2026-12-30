@@ -420,6 +420,37 @@ impl Gen<'_> {
                 }
                 _ => {}
             },
+            (0x40, 0x3c..=0x3f) if matches!(x, 0x38..=0x3a) => {
+                // DIV, SQRT, RSQRT to `q`, by the VU's rounding (as vec.rs)
+                let (a, b) = (vf(is) + 4 * (op >> 21 & 3) as i32, vf(it) + 4 * (op >> 23 & 3) as i32);
+                self.a.sse_m(0xf3, 0x10, 2, BP, b);
+                if x != 0x38 {
+                    self.a.sse_r(0, 0x54, 2, 14);
+                    self.clamp(2, 3);
+                    self.a.sse_r(0xf3, 0x51, 2, 2);
+                }
+                if x == 0x39 {
+                    self.a.sse_m(0xf3, 0x11, 2, BX, sc!(q));
+                    return;
+                }
+                self.a.sse_m(0xf3, 0x10, 1, BP, a);
+                // x4: the largest number with the quotient's sign; x5: divided by nothing
+                self.mov(4, 1);
+                self.a.sse_r(0, 0x57, 4, 2);
+                self.a.sse_r(0, 0x54, 4, 13);
+                self.a.sse_r(0, 0x56, 4, 12);
+                self.mov(5, 2);
+                self.a.sse_m(0, 0x54, 5, BX, sc!(exp));
+                self.a.sse_r(0, 0x57, 3, 3);
+                self.a.sse_r(0x66, 0x76, 5, 3);
+                self.clamp(1, 3);
+                self.clamp(2, 3);
+                self.a.sse_r(0xf3, 0x5e, 1, 2);
+                self.a.sse_r(0, 0x54, 4, 5);
+                self.a.sse_r(0, 0x55, 5, 1);
+                self.a.sse_r(0, 0x56, 5, 4);
+                self.a.sse_m(0xf3, 0x11, 5, BX, sc!(q));
+            }
             _ => {
                 self.a.sse_m(0, 0x29, 0, BX, sc!(up));
                 self.helper(help::lower as *const () as u64, op);
@@ -698,11 +729,19 @@ fn build(c: &Cpu, pc: usize, scratch: *const Scratch) -> Result<fn(&mut Core), S
     Ok(unsafe { std::mem::transmute::<*mut u8, fn(&mut Core)>(code.at) })
 }
 
+/// A program by its start address / 8: not met yet, or its code (None: the interpreter runs it).
+type Starts = [Option<Option<fn(&mut Core)>>; 512];
+
+/// What one `Cpu`'s thread has built. A game resumes its programs some ten thousand times a field, so finding one is a look into a table.
 struct Programs {
     scratch: Box<Scratch>,
-    /// hash of micro memory -> start address -> code (None: the interpreter runs it)
-    known: HashMap<(u64, usize), Option<fn(&mut Core)>>,
-    now: (u32, usize, u64),
+    /// by hash of micro memory
+    known: HashMap<u64, usize>,
+    sets: Vec<Box<Starts>>,
+    /// micro memory's generation and place, and which set that is
+    now: (u32, usize),
+    hash: u64,
+    set: usize,
 }
 
 fn scratch() -> Box<Scratch> {
@@ -732,29 +771,56 @@ fn scratch() -> Box<Scratch> {
     s
 }
 
-thread_local!(static P: std::cell::RefCell<Programs> = std::cell::RefCell::new(Programs { scratch: scratch(), known: HashMap::new(), now: (0, 0, 0) }));
+/// The one used last. Each belongs to the micro memory at `now.1`, that is to one `Cpu`, and is only touched by who holds that `Cpu`.
+static LAST: std::sync::atomic::AtomicPtr<Programs> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static ALL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cold]
+fn programs(at: usize) -> *mut Programs {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = all.iter().find(|a| a.0 == at) {
+        return p.1 as *mut Programs;
+    }
+    let p = Box::into_raw(Box::new(Programs { scratch: scratch(), known: HashMap::new(), sets: Vec::new(), now: (0, at), hash: 0, set: usize::MAX }));
+    all.push((at, p as usize));
+    p
+}
 
 /// `Cpu::vu0_exec_interp`, built. None: this program is left to the interpreter.
 pub fn run(c: &mut Cpu, pc: usize) -> Option<Result<u64, String>> {
-    P.with_borrow_mut(|p| {
-        // micro memory changes only with its generation number (another Cpu has its own memory)
-        let key = (c.mem.vu0m_gen, c.mem.vu0m.as_ptr() as usize);
-        if (p.now.0, p.now.1) != key || p.known.is_empty() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let at = c.mem.vu0m.as_ptr() as usize;
+    let mut last = LAST.load(Acquire);
+    // SAFETY: never freed; `now.1` never changes.
+    if last.is_null() || unsafe { (&raw const (*last).now.1).read() } != at {
+        last = programs(at);
+        LAST.store(last, Release);
+    }
+    // SAFETY: it is this `Cpu`'s, which is borrowed mutably here.
+    let p = unsafe { &mut *last };
+    {
+        // micro memory changes only with its generation number
+        if p.now.0 != c.mem.vu0m_gen || p.set == usize::MAX {
             let h = c.mem.vu0m.chunks_exact(8).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from_le_bytes(b.try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(23));
-            p.now = (key.0, key.1, h);
+            let sets = &mut p.sets;
+            p.set = *p.known.entry(h).or_insert_with(|| {
+                sets.push(Box::new([None; 512]));
+                sets.len() - 1
+            });
+            (p.now.0, p.hash) = (c.mem.vu0m_gen, h);
         }
-        let k = (p.now.2, pc);
-        let f = match p.known.get(&k) {
-            Some(f) => *f,
+        let slot = pc >> 3 & 511;
+        let f = match p.sets[p.set][slot] {
+            Some(f) => f,
             None => {
                 let t = std::time::Instant::now();
                 let r = build(c, pc, &*p.scratch);
                 match &r {
-                    Ok(_) => eprintln!("jit: vector program {:016x} at {pc:03x}: built in {} us", k.0, t.elapsed().as_micros()),
-                    Err(e) => eprintln!("jit: vector program {:016x} at {pc:03x}: left to the interpreter ({e})", k.0),
+                    Ok(_) => eprintln!("jit: vector program {:016x} at {pc:03x}: built in {} us", p.hash, t.elapsed().as_micros()),
+                    Err(e) => eprintln!("jit: vector program {:016x} at {pc:03x}: left to the interpreter ({e})", p.hash),
                 }
                 let r = r.ok();
-                p.known.insert(k, r);
+                p.sets[p.set][slot] = Some(r);
                 r
             }
         }?;
@@ -775,7 +841,7 @@ pub fn run(c: &mut Cpu, pc: usize) -> Option<Result<u64, String>> {
                 Ok(0)
             }
         })
-    })
+    }
 }
 
 /// From now on VU0 programs run built.

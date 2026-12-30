@@ -431,8 +431,8 @@ impl Core {
 		if let Some(d) = self.last.replace(now).map(|t| (now - t).as_secs_f32() * 1000.0).filter(|d| *d < 200.0) {
 			self.every += (d - self.every) * if self.every == 0.0 { 1.0 } else { 0.1 };
 		}
-		// At four refreshes a frame or more the in-between picture gets two of them.
-		let times = if self.every > 4.2 * crate::viewer::pace::refresh_ms() { 2 } else { 1 };
+		// From three and a half refreshes a frame on, the in-between picture gets two of them.
+		let times = if self.every > 3.4 * crate::viewer::pace::refresh_ms() { 2 } else { 1 };
 		self.pacer.give(Job { surf: surf.clone(), queue: q.clone(), between: between.then(|| (self.gen_tex[n].clone(), times)), frame: self.back[n].clone(), given: now });
 		let since = *self.count.0.get_or_insert(now);
 		self.count.1 += 1;

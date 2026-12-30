@@ -3,7 +3,7 @@
 use crate::translate::{Kind, kind, target};
 use std::collections::{BTreeSet, HashSet};
 
-fn valid(op: u32) -> bool {
+pub(crate) fn valid(op: u32) -> bool {
     if op == 0xcdcd_cdcd {
         return false;
     }
