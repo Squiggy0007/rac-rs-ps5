@@ -46,8 +46,46 @@ bool ends(const std::string& s, const char* with) { const std::size_t n = std::s
 std::string plain(const std::string& s) { std::string o; for (const char ch : s) if (std::isalnum(static_cast<unsigned char>(ch))) o += char(std::toupper(static_cast<unsigned char>(ch))); return o; }
 std::string stem(const std::string& name) { return name.substr(0, name.rfind('.')); }
 
-// Threads that take the slow parts: a pack is thousands of small files, and making, checking and writing each one after the other on
-// the thread that also unpacked took most of the time. The work waiting never holds more than kWaiting bytes.
+// Where the time goes, for the log.
+struct Times {
+    std::atomic<std::uint64_t> read{0}, decode{0}, check{0}, write{0}, finish{0};
+    static std::uint64_t now() { return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+};
+struct Timed {
+    std::atomic<std::uint64_t>& to;
+    std::uint64_t began = Times::now();
+    explicit Timed(std::atomic<std::uint64_t>& t) : to(t) {}
+    ~Timed() { to += Times::now() - began; }
+    Timed(const Timed&) = delete;
+    Timed& operator=(const Timed&) = delete;
+};
+
+// Memory that is used again: the console maps and clears large pieces anew each time they are asked for.
+class Buffers {
+public:
+    using Piece = std::unique_ptr<unsigned char[]>;
+    Piece get(std::size_t n) {
+        const std::size_t size = round(n);
+        {
+            const std::scoped_lock hold(m_lock);
+            if (auto& v = m_free[size]; !v.empty()) { Piece p = std::move(v.back()); v.pop_back(); m_kept -= size; return p; }
+        }
+        return Piece(new unsigned char[size]);
+    }
+    void put(std::size_t n, Piece p) {
+        const std::size_t size = round(n);
+        const std::scoped_lock hold(m_lock);
+        if (p && m_kept + size <= (192u << 20)) { m_kept += size; m_free[size].push_back(std::move(p)); }
+    }
+
+private:
+    static std::size_t round(std::size_t n) { std::size_t s = 64 << 10; while (s < n) s *= 2; return s; }
+    std::mutex m_lock;
+    std::map<std::size_t, std::vector<Piece>> m_free;
+    std::size_t m_kept = 0;
+};
+
+// Threads that check the pictures and put them together. The work waiting never holds more than kWaiting bytes.
 class Pool {
 public:
     Pool(int threads, const std::function<void(const std::string&)>& line, const std::function<bool()>& go_on) : m_line(line), m_go_on(go_on) {
@@ -83,7 +121,7 @@ public:
         m_less.notify_all();
     }
     void check() { const std::scoped_lock hold(m_lock); if (!m_why.empty()) fail(m_why); }
-    void did(std::uint64_t n) { m_done += n; }
+    void did(std::uint64_t n) { m_done += n; m_pictures++; }
     // On the job's own thread: tells how far it is and hears a stop, until `ready` and nothing is left to do.
     void wait(const std::function<bool()>& ready) {
         std::unique_lock hold(m_lock);
@@ -99,7 +137,16 @@ public:
         m_line("launcher-copied: " + std::to_string(m_done));
     }
     void tell() {
-        if (const double now = now_seconds(); now - m_last > .25) { m_last = now; m_line("launcher-copied: " + std::to_string(m_done)); }
+        const double now = now_seconds();
+        if (now - m_last > .25) { m_last = now; m_line("launcher-copied: " + std::to_string(m_done)); }
+        if (now - m_told > 10) {
+            char t[120];
+            const std::uint64_t done = m_done;
+            const int n = m_pictures;
+            std::snprintf(t, sizeof t, "%.0f MB, %d pictures so far: %.0f MB/s, %.0f pictures/s", double(done) / 1e6, n, double(done - m_done_told) / 1e6 / (now - m_told), double(n - m_pictures_told) / (now - m_told));
+            m_line(t);
+            m_told = now; m_done_told = done; m_pictures_told = n;
+        }
         if (!m_go_on()) { failed("stopped"); fail("stopped"); }
     }
     void nudge() { m_less.notify_all(); }
@@ -138,38 +185,126 @@ private:
     std::string m_why;
     bool m_over = false;
     std::atomic<std::uint64_t> m_done{0};
-    double m_last = 0;
+    std::atomic<int> m_pictures{0};
+    double m_last = 0, m_told = now_seconds();
+    std::uint64_t m_done_told = 0;
+    int m_pictures_told = 0;
 };
-constexpr int kWriters = 6;
+constexpr int kCheckers = 4;
 constexpr std::uint64_t kLargest = 512u << 20;  // one picture
 
 bool wanted(const std::string& name) {
     if (name.empty() || name[0] == '/' || name.find('\\') != std::string::npos || name.find(':') != std::string::npos || ("/" + name + "/").find("/../") != std::string::npos || ("/" + name).find("/.") != std::string::npos) return false;
     if (("/" + name).find("/__MACOSX/") != std::string::npos || strcasestr(("/" + name).c_str(), "/dumps/")) return false;
-    return ends(name, ".png") || ends(name, ".dds");
+    if (!ends(name, ".png") && !ends(name, ".dds")) return false;
+    // a PCSX2 name, <hashes>-<8 hex digits>: what is not one (a readme's picture, a dump's "-mip1") no game looks for
+    const std::string file = stem(name.substr(name.rfind('/') + 1));
+    const std::size_t at = file.rfind('-');
+    return name.size() < 800 && at != std::string::npos && at && file.size() - at == 9 && std::all_of(file.begin() + long(at) + 1, file.end(), [](unsigned char c) { return std::isxdigit(c); });
 }
-// All the folders first, on one thread.
-void make_folders(const std::string& to, const std::set<std::string>& dirs) {
-    for (const std::string& d : dirs) if (!files::make_dirs(to + "/" + d)) fail("cannot write to " + to + "/" + d);
-}
-std::string folder_of(const std::string& name) { const std::size_t at = name.rfind('/'); return at == std::string::npos ? "" : name.substr(0, at); }
-
-// One whole picture: checked, then written.
-void write_picture(const std::string& path, const std::string& name, const unsigned char* p, std::size_t n, bool has_crc, std::uint32_t crc) {
-    if (has_crc && CrcCalc(p, n) != crc) fail(name + " is damaged in the archive: download it again");
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0) fail(errno == ENOSPC ? "there is not enough free space" : "cannot write " + path + ": " + std::strerror(errno));
-    for (std::size_t done = 0; done < n;) {
-        const ssize_t w = ::write(fd, p + done, std::min<std::size_t>(n - done, 16u << 20));
-        if (w <= 0) {
-            const int e = errno;
-            ::close(fd);
-            fail(e == ENOSPC || !w ? "there is not enough free space" : std::string("writing failed: ") + std::strerror(e));
-        }
-        done += std::size_t(w);
+// All pictures of a pack in one file, textures/levels.pack: the console needs 5 ms to make a file, 100 when several are made at once and
+// more the more there are, and writes small ones at 17 MB/s; one large file it writes at 70, 8 MB at a time (measured on it).
+// The format is ps5/shell/pack.c's: "ORPACK1\n", the files, each at a multiple of 64; for each folder and file: folder? (4 bytes), the
+// length of its path (4), place (8), size (8), path, a folder before what is in it; last where that begins (8) and how many (8).
+class Store {
+public:
+    Store(const std::string& path, Buffers& buffers, Times& times) : m_path(path), m_buffers(buffers), m_times(times) {}
+    ~Store() { if (m_fd >= 0) ::close(m_fd); }
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+    // Every picture, before the first is written: they lie in this order. Where it begins; 0: it is there already.
+    std::uint64_t add(const std::string& name, std::uint64_t size) {
+        if (!m_names.insert(name).second) return 0;
+        const std::uint64_t at = m_at;
+        m_list.push_back({name, at, size});
+        m_at += up(size);
+        return at;
     }
-    if (::close(fd) != 0) fail("writing failed");
-}
+    void begin() {
+        std::string index;
+        std::uint64_t n = 0;
+        const auto entry = [&](std::uint32_t dir, const std::string& name, std::uint64_t at, std::uint64_t size) {
+            const std::uint32_t head[2] = {dir, std::uint32_t(name.size())};
+            const std::uint64_t place[2] = {at, size};
+            index.append(reinterpret_cast<const char*>(head), 8).append(reinterpret_cast<const char*>(place), 16).append(name);
+            n++;
+        };
+        std::set<std::string> dirs;
+        for (const File& f : m_list) for (std::size_t s = 0; (s = f.name.find('/', s)) != std::string::npos; s++) dirs.insert(f.name.substr(0, s));
+        for (const std::string& d : dirs) entry(1, d, 0, 0);  // sorted: a folder comes before what is in it
+        for (const File& f : m_list) entry(0, f.name, f.at, f.size);
+        const std::uint64_t end[2] = {m_at, n};
+        index.append(reinterpret_cast<const char*>(end), 16);
+        m_size = m_at + index.size();
+        m_fd = ::open(m_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (m_fd < 0) fail("cannot write " + m_path + ": " + std::strerror(errno));
+        (void)!::ftruncate(m_fd, off_t(m_size));
+        unsigned char head[64] = "ORPACK1\n";
+        fill(0, head, 64);
+        fill(m_at, reinterpret_cast<const unsigned char*>(index.data()), index.size());
+    }
+    // From any thread, in any order; every byte once.
+    void picture(std::uint64_t at, const unsigned char* p, std::uint64_t n) {
+        static const unsigned char none[64] = {};
+        fill(at, p, n);
+        fill(at + n, none, up(n) - n);
+    }
+    void finish() {
+        const Timed t(m_times.finish);
+        if (!m_parts.empty()) fail("the archive is damaged: download it again");
+        (void)!::fsync(m_fd);
+        const int r = ::close(m_fd);
+        m_fd = -1;
+        if (r != 0) fail("writing failed");
+    }
+
+private:
+    static constexpr std::uint64_t kPart = 8u << 20;
+    struct File { std::string name; std::uint64_t at, size; };
+    struct Part { Buffers::Piece bytes; std::uint64_t left; };
+    static std::uint64_t up(std::uint64_t n) { return (n + 63) & ~std::uint64_t(63); }
+    void fill(std::uint64_t at, const unsigned char* p, std::uint64_t n) {
+        while (n) {
+            const std::uint64_t k = at / kPart, from = at % kPart, some = std::min(n, kPart - from);
+            Part* part;
+            {
+                const std::scoped_lock hold(m_lock);
+                Part& x = m_parts[k];
+                if (!x.bytes) x = {m_buffers.get(kPart), std::min(kPart, m_size - k * kPart)};
+                part = &x;  // a map's things stay where they are
+            }
+            std::memcpy(part->bytes.get() + from, p, some);
+            Part full;
+            {
+                const std::scoped_lock hold(m_lock);
+                if (!(part->left -= some)) { full = std::move(*part); m_parts.erase(k); }
+            }
+            if (full.bytes) { write(k * kPart, full.bytes.get(), std::min(kPart, m_size - k * kPart)); m_buffers.put(kPart, std::move(full.bytes)); }
+            at += some; p += some; n -= some;
+        }
+    }
+    void write(std::uint64_t at, const unsigned char* p, std::uint64_t n) {
+        const std::scoped_lock hold(m_one);  // one at a time is as fast as four
+        const Timed t(m_times.write);
+        while (n) {
+            const ssize_t w = ::pwrite(m_fd, p, n, off_t(at));
+            if (w <= 0) fail(w == 0 || errno == ENOSPC ? "there is not enough free space" : std::string("writing failed: ") + std::strerror(errno));
+            at += std::uint64_t(w); p += w; n -= std::uint64_t(w);
+        }
+    }
+    std::string m_path;
+    Buffers& m_buffers;
+    Times& m_times;
+    std::vector<File> m_list;
+    std::set<std::string> m_names;
+    std::map<std::uint64_t, Part> m_parts;
+    std::mutex m_lock, m_one;
+    std::uint64_t m_at = 64, m_size = 0;
+    int m_fd = -1;
+};
+// What an install has at hand.
+struct Work { Store& store; Buffers& buffers; Times& times; int count = 0; std::uint64_t total = 0; std::string how; };
+void check(const std::string& name, const unsigned char* p, std::size_t n, std::uint32_t crc) { if (CrcCalc(p, n) != crc) fail(name + " is damaged in the archive: download it again"); }
 
 struct Fd {
     int fd;
@@ -191,7 +326,7 @@ void read_at(int fd, void* to, std::size_t n, std::uint64_t at) {
 
 std::uint64_t le(const unsigned char* p, int n) { std::uint64_t v = 0; for (int i = n; i--;) v = v << 8 | p[i]; return v; }
 
-void unzip(int fd, const std::string& to, const std::function<void(const std::string&)>& line, const std::function<bool()>& go_on, int& count, std::uint64_t& total) {
+void unzip(int fd, const std::function<void(const std::string&)>& line, const std::function<bool()>& go_on, Work& w) {
     const std::uint64_t all = size_of(fd), tail = std::min<std::uint64_t>(all, 66000);
     std::string b(tail, 0);
     read_at(fd, b.data(), tail, all - tail);
@@ -208,11 +343,9 @@ void unzip(int fd, const std::string& to, const std::function<void(const std::st
     if (from > all || size > all - from || size > 512u << 20) fail("the zip file is damaged");
     std::string dir(size, 0);
     read_at(fd, dir.data(), size, from);
-    struct Entry { std::string name; std::uint64_t packed, size, at; std::uint32_t crc; int method; };
+    struct Entry { std::string name; std::uint64_t packed, size, at; std::uint32_t crc; int method; std::uint64_t to = 0; };
     std::vector<Entry> list;
     const auto* d = reinterpret_cast<const unsigned char*>(dir.data());
-    total = 0;
-    std::set<std::string> dirs;
     for (std::uint64_t i = 0, at = 0; i < n; i++) {
         if (at + 46 > size || le(d + at, 4) != 0x02014b50) fail("the zip file is damaged");
         const std::size_t name = le(d + at + 28, 2), extra = le(d + at + 30, 2), note = le(d + at + 32, 2);
@@ -229,33 +362,42 @@ void unzip(int fd, const std::string& to, const std::function<void(const std::st
         if (!wanted(x.name)) continue;
         if (x.method != 0 && x.method != 8) fail("this zip is packed in a way that is not supported: unpack it and pack it again as a normal zip");
         if (x.size > kLargest || x.packed > kLargest) fail(x.name + " is too large");
-        total += x.size;
-        dirs.insert(folder_of(x.name));
+        if (!(x.to = w.store.add(x.name, x.size))) continue;
+        w.total += x.size;
         list.push_back(std::move(x));
     }
-    line("launcher-total: " + std::to_string(total));
-    make_folders(to, dirs);
-    Pool pool(kWriters, line, go_on);
+    w.count = int(list.size());
+    if (list.empty()) return;
+    line("launcher-total: " + std::to_string(w.total));
+    w.how = "zip";
+    w.store.begin();
+    Pool pool(kCheckers, line, go_on);
     for (const Entry& x : list) {
         pool.tell();
-        pool.add(x.packed + x.size, [&pool, &x, &to, fd] {
-            unsigned char h[30];
-            read_at(fd, h, 30, x.at);
-            if (le(h, 4) != 0x04034b50) fail("the zip file is damaged");
-            std::vector<unsigned char> packed(x.packed + 1), out;
-            read_at(fd, packed.data(), x.packed, x.at + 30 + le(h + 26, 2) + le(h + 28, 2));
-            const unsigned char* bytes = packed.data();
+        pool.add(x.packed + x.size, [&pool, &x, &w, fd] {
+            Buffers::Piece packed = w.buffers.get(x.packed + 1), out;
+            {
+                const Timed t(w.times.read);
+                unsigned char h[30];
+                read_at(fd, h, 30, x.at);
+                if (le(h, 4) != 0x04034b50) fail("the zip file is damaged");
+                read_at(fd, packed.get(), x.packed, x.at + 30 + le(h + 26, 2) + le(h + 28, 2));
+            }
+            const unsigned char* bytes = packed.get();
             if (x.method == 8) {
-                out.resize(x.size + 1);
-                if (stbi_zlib_decode_noheader_buffer(reinterpret_cast<char*>(out.data()), int(x.size), reinterpret_cast<const char*>(packed.data()), int(x.packed)) != int(x.size)) fail(x.name + " is damaged in the archive: download it again");
-                bytes = out.data();
+                const Timed t(w.times.decode);
+                out = w.buffers.get(x.size + 1);
+                if (stbi_zlib_decode_noheader_buffer(reinterpret_cast<char*>(out.get()), int(x.size), reinterpret_cast<const char*>(packed.get()), int(x.packed)) != int(x.size)) fail(x.name + " is damaged in the archive: download it again");
+                bytes = out.get();
             } else if (x.packed != x.size) fail("the zip file is damaged");
-            write_picture(to + "/" + x.name, x.name, bytes, x.size, true, x.crc);
+            { const Timed t(w.times.check); check(x.name, bytes, x.size, x.crc); }
+            w.store.picture(x.to, bytes, x.size);
+            w.buffers.put(x.packed + 1, std::move(packed));
+            if (out) w.buffers.put(x.size + 1, std::move(out));
             pool.did(x.size);
         });
     }
     pool.wait([] { return true; });
-    count = int(list.size());
 }
 
 // ---- .7z, read as a stream: a pack is often one block of several GB, more than 7-Zip's own small reader could hold in memory
@@ -325,8 +467,8 @@ std::vector<Run> runs(int fd, std::uint64_t from, std::uint64_t left, std::uint6
 // The pictures of one block. Its runs are unpacked side by side, so a picture's bytes can come from two of them, in any order.
 class Block {
 public:
-    struct Item { std::string name; std::uint64_t at, size; bool has_crc; std::uint32_t crc; };
-    Block(Pool& pool, const std::string& to, std::vector<Item> items) : m_pool(pool), m_to(to), m_items(std::move(items)) {}
+    struct Item { std::string name; std::uint64_t at, size; bool has_crc; std::uint32_t crc; std::uint64_t to; };
+    Block(Pool& pool, Work& work, std::vector<Item> items) : m_pool(pool), m_work(work), m_items(std::move(items)) {}
     // `n` bytes of the block from `at` on
     void give(std::uint64_t at, const Byte* p, std::size_t n) {
         const std::uint64_t end = at + n;
@@ -342,12 +484,14 @@ public:
                 if (!slot) { slot = std::make_shared<Part>(); slot->left = i->size; }
                 part = slot;
             }
-            std::call_once(part->made, [&] { part->bytes.reset(new unsigned char[i->size]); });
+            std::call_once(part->made, [&] { part->bytes = m_work.buffers.get(i->size); });
             std::memcpy(part->bytes.get() + (a - i->at), p + (a - at), std::size_t(b - a));
             if (part->left.fetch_sub(b - a) != b - a) continue;
             { const std::scoped_lock hold(m_lock); m_parts.erase(k); }
             m_pool.add(i->size, [this, part, item = &*i] {
-                write_picture(m_to + "/" + item->name, item->name, part->bytes.get(), item->size, item->has_crc, item->crc);
+                if (item->has_crc) { const Timed t(m_work.times.check); check(item->name, part->bytes.get(), item->size, item->crc); }
+                m_work.store.picture(item->to, part->bytes.get(), item->size);
+                m_work.buffers.put(item->size, std::move(part->bytes));
                 m_pool.did(item->size);
             });
         }
@@ -356,15 +500,69 @@ public:
 private:
     struct Part { std::once_flag made; std::unique_ptr<unsigned char[]> bytes; std::atomic<std::uint64_t> left{0}; };
     Pool& m_pool;
-    const std::string& m_to;
+    Work& m_work;
     std::vector<Item> m_items;
     std::mutex m_lock;
     std::map<std::size_t, std::shared_ptr<Part>> m_parts;
 };
 
+// The archive's bytes, read by a thread of its own a few pieces ahead: from a USB drive the unpacker would wait for each.
+class Ahead {
+public:
+    Ahead(int fd, std::uint64_t from, std::uint64_t left, Times& times) : m_times(times), m_thread([this, fd, from, left] { serve(fd, from, left); }) {}
+    ~Ahead() { { const std::scoped_lock hold(m_lock); m_over = true; } m_change.notify_all(); m_thread.join(); }
+    Ahead(const Ahead&) = delete;
+    Ahead& operator=(const Ahead&) = delete;
+    // The next piece, in place of the last; empty at the end.
+    void next(std::vector<unsigned char>& piece) {
+        const Timed t(m_times.read);
+        std::unique_lock hold(m_lock);
+        if (piece.capacity()) m_empty.push_back(std::move(piece));
+        piece = {};
+        m_change.notify_all();
+        m_change.wait(hold, [this] { return !m_ready.empty() || m_end; });
+        if (m_ready.empty()) { if (!m_why.empty()) fail(m_why); return; }
+        piece = std::move(m_ready.front());
+        m_ready.pop_front();
+        m_change.notify_all();
+    }
+
+private:
+    void serve(int fd, std::uint64_t from, std::uint64_t left) {
+        try {
+            while (left) {
+                std::vector<unsigned char> b;
+                {
+                    std::unique_lock hold(m_lock);
+                    m_change.wait(hold, [this] { return m_over || m_ready.size() < 4; });
+                    if (m_over) return;
+                    if (!m_empty.empty()) { b = std::move(m_empty.back()); m_empty.pop_back(); }
+                }
+                b.resize(std::size_t(std::min<std::uint64_t>(left, 4 << 20)));
+                read_at(fd, b.data(), b.size(), from);
+                from += b.size(); left -= b.size();
+                { const std::scoped_lock hold(m_lock); m_ready.push_back(std::move(b)); }
+                m_change.notify_all();
+            }
+        } catch (const Failed& f) { const std::scoped_lock hold(m_lock); m_why = f.why; }
+        catch (const std::bad_alloc&) { const std::scoped_lock hold(m_lock); m_why = "not enough memory"; }
+        { const std::scoped_lock hold(m_lock); m_end = true; }
+        m_change.notify_all();
+    }
+    Times& m_times;
+    std::mutex m_lock;
+    std::condition_variable m_change;
+    std::deque<std::vector<unsigned char>> m_ready;
+    std::vector<std::vector<unsigned char>> m_empty;
+    std::string m_why;
+    bool m_over = false, m_end = false;
+    std::thread m_thread;
+};
+
 enum class How { Copy, Lzma, Lzma2 };
-void unpack(int fd, How how, const Byte* props, const Run& run, Pool& pool, Block& block) {
-    std::vector<unsigned char> packed(1 << 20);
+void unpack(int fd, How how, const Byte* props, const Run& run, Pool& pool, Block& block, Times& times) {
+    Ahead ahead(fd, run.from, run.packed, times);
+    std::vector<unsigned char> packed;
     CLzma2Dec two;
     CLzmaDec& one = two.decoder;
     LzmaDec_CONSTRUCT(&one)
@@ -374,14 +572,15 @@ void unpack(int fd, How how, const Byte* props, const Run& run, Pool& pool, Bloc
         if ((lzma2 ? Lzma2Dec_Allocate(&two, props[0], &kAlloc) : LzmaDec_Allocate(&one, props, 5, &kAlloc)) != SZ_OK) fail("not enough memory for this 7z: pack it as a zip on a computer");
         if (lzma2) Lzma2Dec_Init(&two); else LzmaDec_Init(&one);
     }
-    std::uint64_t from = run.from, left = run.packed, want = run.size, at = run.at;
+    std::uint64_t left = run.packed, want = run.size, at = run.at;
     size_t have = 0, used = 0;
     while (want) {
         pool.check();
         if (used == have && left) {
-            have = size_t(std::min<std::uint64_t>(left, packed.size()));
-            read_at(fd, packed.data(), have, from);
-            from += have; left -= have; used = 0;
+            ahead.next(packed);
+            have = packed.size(); used = 0;
+            if (!have || have > left) fail("the 7z file is damaged: download it again");
+            left -= have;
         }
         if (how == How::Copy) {
             if (used == have) fail("the 7z file is damaged");
@@ -394,7 +593,9 @@ void unpack(int fd, How how, const Byte* props, const Run& run, Pool& pool, Bloc
         const SizeT start = one.dicPos, limit = SizeT(std::min<std::uint64_t>(one.dicBufSize - start, std::min<std::uint64_t>(want, 4 << 20)));
         SizeT n = have - used;
         ELzmaStatus status;
+        const std::uint64_t began = Times::now();
         const SRes got = lzma2 ? Lzma2Dec_DecodeToDic(&two, start + limit, packed.data() + used, &n, LZMA_FINISH_ANY, &status) : LzmaDec_DecodeToDic(&one, start + limit, packed.data() + used, &n, LZMA_FINISH_ANY, &status);
+        times.decode += Times::now() - began;
         used += n;
         const SizeT made = one.dicPos - start;
         if (got != SZ_OK || (!made && !n && (!left || used != have))) fail("the 7z file is damaged: download it again");
@@ -403,7 +604,7 @@ void unpack(int fd, How how, const Byte* props, const Run& run, Pool& pool, Bloc
     }
 }
 
-void unseven(int fd, const std::string& to, const std::function<void(const std::string&)>& line, const std::function<bool()>& go_on, int& count, std::uint64_t& total) {
+void unseven(int fd, const std::function<void(const std::string&)>& line, const std::function<bool()>& go_on, Work& w) {
     Look in{{look_read, look_seek}, fd, 0, size_of(fd)};
     CLookToRead2 look;
     LookToRead2_CreateVTable(&look, False);
@@ -422,11 +623,8 @@ void unseven(int fd, const std::string& to, const std::function<void(const std::
     // every block's pictures, and all folders, before anything is unpacked
     struct Plan { How how; const Byte* props; std::uint64_t dictionary; std::vector<Run> runs; std::unique_ptr<Block> block; };
     std::vector<std::vector<Block::Item>> items(db.db.NumFolders);
-    std::set<std::string> dirs;
-    total = 0;
     std::vector<std::uint64_t> filled(db.db.NumFolders, 0);
     std::vector<UInt16> name;
-    std::vector<std::string> empty;
     for (UInt32 i = 0; i < db.NumFiles; i++) {
         const UInt32 f = db.FileToFolder[i];
         const std::uint64_t size = SzArEx_GetFileSize(&db, i);
@@ -437,20 +635,21 @@ void unseven(int fd, const std::string& to, const std::function<void(const std::
         std::string n = utf8(name);
         if (SzArEx_IsDir(&db, i) || !wanted(n)) continue;
         if (size > kLargest) fail(n + " is too large");
-        dirs.insert(folder_of(n));
-        count++;
-        total += size;
-        if (!size || f == UInt32(-1)) { empty.push_back(std::move(n)); continue; }
+        if (!size || f == UInt32(-1)) continue;
+        const std::uint64_t place = w.store.add(n, size);
+        if (!place) continue;
+        w.count++;
+        w.total += size;
         const bool has = SzBitWithVals_Check(&db.CRCs, i);
-        items[f].push_back({std::move(n), at, size, has, has ? db.CRCs.Vals[i] : 0});
+        items[f].push_back({std::move(n), at, size, has, has ? db.CRCs.Vals[i] : 0, place});
     }
-    line("launcher-total: " + std::to_string(total));
-    make_folders(to, dirs);
-    for (const std::string& n : empty) write_picture(to + "/" + n, n, nullptr, 0, false, 0);
+    if (!w.count) return;
+    line("launcher-total: " + std::to_string(w.total));
+    w.store.begin();
 
     // Declared in this order: the pool's threads end before what they use.
     std::vector<Plan> plans;
-    Pool pool(kWriters, line, go_on);
+    Pool pool(kCheckers, line, go_on);
     std::uint64_t dictionary = 1 << 16;
     for (UInt32 f = 0; f < db.db.NumFolders; f++) {
         if (items[f].empty()) continue;
@@ -466,7 +665,7 @@ void unseven(int fd, const std::string& to, const std::function<void(const std::
         const UInt32 stream = db.db.FoStartPackStreamIndex[f];
         const std::uint64_t from = db.dataPos + db.db.PackPositions[stream], left = db.db.PackPositions[stream + 1] - db.db.PackPositions[stream], want = SzAr_GetFolderUnpackSize(&db.db, f);
         if (filled[f] > want) fail("the 7z file is damaged");
-        Plan p{copy ? How::Copy : lzma ? How::Lzma : How::Lzma2, props, 0, {}, std::make_unique<Block>(pool, to, std::move(items[f]))};
+        Plan p{copy ? How::Copy : lzma ? How::Lzma : How::Lzma2, props, 0, {}, std::make_unique<Block>(pool, w, std::move(items[f]))};
         if (lzma) p.dictionary = le(props + 1, 4);
         if (lzma2) p.dictionary = props[0] == 40 ? 0xffffffff : std::uint64_t(2 | (props[0] & 1)) << (props[0] / 2 + 11);
         if (want) p.runs = lzma2 ? runs(fd, from, left, want) : std::vector<Run>{{from, left, 0, want}};
@@ -478,10 +677,16 @@ void unseven(int fd, const std::string& to, const std::function<void(const std::
     for (const Plan& p : plans) for (const Run& r : p.runs) tasks.push_back({&p, &r});
     // each unpacker holds a whole dictionary: 512 MB together at most
     const std::size_t side = std::min<std::uint64_t>({6, tasks.size(), std::max<std::uint64_t>(1, (512u << 20) / dictionary)});
+    {
+        char t[160];
+        std::snprintf(t, sizeof t, "7z, %zu block%s of %s in %zu part%s, dictionary %.0f MB, %zu unpacking", plans.size(), plans.size() == 1 ? "" : "s", plans.empty() ? "?" : plans[0].how == How::Copy ? "stored bytes" : plans[0].how == How::Lzma ? "LZMA" : "LZMA2", tasks.size(), tasks.size() == 1 ? "" : "s", double(dictionary) / 1048576, side);
+        w.how = t;
+        line(w.how);
+    }
     std::atomic<std::size_t> taken{0}, busy{side};
     std::vector<std::thread> threads;
     const auto work = [&] {
-        try { for (std::size_t i; (i = taken++) < tasks.size();) unpack(fd, tasks[i].plan->how, tasks[i].plan->props, *tasks[i].run, pool, *tasks[i].plan->block); }
+        try { for (std::size_t i; (i = taken++) < tasks.size();) unpack(fd, tasks[i].plan->how, tasks[i].plan->props, *tasks[i].run, pool, *tasks[i].plan->block, w.times); }
         catch (const Failed& f) { pool.failed(f.why); }
         catch (const std::bad_alloc&) { pool.failed("not enough memory"); }
         busy--;
@@ -582,24 +787,30 @@ int install(const Paths& paths, const std::string& game, const std::string& arch
         if (!files::remove_tree(beside, error)) fail(error);
         if (!files::make_dirs(beside + "/textures")) fail("cannot write to " + dir);
         line("unpacking " + archive);
-        int count = 0;
-        std::uint64_t total = 0;
         const double began = now_seconds();
+        Buffers buffers;
+        Times times;
+        Store store(beside + "/textures/levels.pack", buffers, times);
+        Work w{store, buffers, times, 0, 0, ""};
         {
             const Fd f(archive);
-            (ends(file, ".7z") ? unseven : unzip)(f.fd, beside + "/textures", line, go_on, count, total);
+            (ends(file, ".7z") ? unseven : unzip)(f.fd, line, go_on, w);
         }
-        if (!count) fail("there are no texture pictures in " + file);
+        if (!w.count) fail("there are no texture pictures in " + file);
+        store.finish();
         std::string shown;
         for (const char ch : name) if (static_cast<unsigned char>(ch) >= 32 && ch != '"' && ch != '\\') shown += ch == '_' ? ' ' : ch;
         if (!files::write_whole(beside + "/mod.json", "{\"format\": 1, \"id\": \"" + id + "\", \"name\": \"" + shown + "\", \"game\": \"" + game + "\", \"kind\": \"textures\", \"source\": \"pcsx2\", \"mip_names\": \"both\"}\n", error)) fail(error);
         if (!files::remove_tree(place, error)) fail(error);
         if (std::rename(beside.c_str(), place.c_str()) != 0) fail("cannot put the pack in place: " + std::string(std::strerror(errno)));
         if (!set_on(paths, game, id, true, error)) fail(error);
-        char how[120];
-        const double spent = std::max(.001, now_seconds() - began), mb = double(total) / 1e6;
-        std::snprintf(how, sizeof how, "%d pictures, %.0f MB in %.1f s (%.0f MB/s), in ", count, mb, spent, mb / spent);
-        line(how + place);
+        char t[300];
+        const double spent = std::max(.001, now_seconds() - began), mb = double(w.total) / 1e6;
+        std::snprintf(t, sizeof t, "%d pictures, %.0f MB in %.1f s (%.0f MB/s), in ", w.count, mb, spent, mb / spent);
+        line(t + place);
+        std::snprintf(t, sizeof t, "waiting for the archive %.1f s, unpacking %.1f s, checking %.1f s, writing %.1f s, closing %.1f s (all threads together); ",
+                      double(times.read) / 1e9, double(times.decode) / 1e9, double(times.check) / 1e9, double(times.write) / 1e9, double(times.finish) / 1e9);
+        line(t + w.how);
         return 0;
     } catch (const Failed& f) {
         std::string ignored;

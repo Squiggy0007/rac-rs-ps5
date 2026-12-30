@@ -8,6 +8,12 @@
 /* #include "CpuArch.h" */
 #include "LzmaDec.h"
 
+/* this port: 7-Zip's own assembler decoder, see README.txt */
+#if defined(__x86_64__) && defined(__ELF__) && !defined(LZMA_DEC_C)
+#define Z7_LZMA_DEC_OPT
+#include "LzmaDecOpt.h"
+#endif
+
 // #define kNumTopBits 24
 #define kTopValue ((UInt32)1 << 24)
 

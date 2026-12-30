@@ -46,10 +46,19 @@ assert code == 0 and not os.path.exists(f"{work}/new.zip") and all(after[n] == d
 shutil.rmtree(f"{app}/.update")
 # texture packs: a zip, and 7z files if this computer can make them
 pics = {f"SCUS-97199/replacements/{n:x}-{n * 7:x}-00005dd3.{'dds' if n % 3 else 'png'}": os.urandom(50_000 + n * 997) + bytes(200_000) for n in range(1, 60)}
-rest = {"SCUS-97199/readme.txt": b"hello", "SCUS-97199/dumps/1-2-00005dd3.png": b"x"}
+rest = {"SCUS-97199/readme.txt": b"hello", "SCUS-97199/dumps/1-2-00005dd3.png": b"x", "SCUS-97199/cover.png": b"x", "SCUS-97199/replacements/1-7-00005dd3-mip1.png": b"x"}
 def packs_there(id_, game="rac1"):
     at = f"{work}/data/" + ("" if game == "rac1" else game + "/") + f"mods/{id_}/textures"
-    return {os.path.relpath(os.path.join(d, f), at): open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(at) for f in fs}
+    if not os.path.exists(f"{at}/levels.pack"): return {}
+    assert os.listdir(at) == ["levels.pack"]
+    b = open(f"{at}/levels.pack", "rb").read(); index, n = struct.unpack("<QQ", b[-16:]); out, dirs = {}, {""}; assert b[:8] == b"ORPACK1\n"
+    for _ in range(n):
+        folder, length, place, size = struct.unpack("<IIQQ", b[index:index + 24]); name = b[index + 24:index + 24 + length].decode(); index += 24 + length
+        assert os.path.dirname(name) in dirs, name
+        if folder: dirs.add(name)
+        else: assert place % 64 == 0 and place + size <= len(b); out[name] = b[place:place + size]
+    assert index == len(b) - 16
+    return out
 zipped(f"{work}/data/packs/SCUS-97199_HD Remaster.zip", dict(pics, **rest), "")
 code, said = run("pack", "rac1", f"{work}/data/packs/SCUS-97199_HD Remaster.zip"); assert code == 0 and packs_there("scus-97199-hd-remaster") == pics, said
 said = run("packs")[1]; assert "archive|SCUS-97199_HD Remaster.zip|rac1" in said and "pack|rac1|scus-97199-hd-remaster|SCUS-97199 HD Remaster|1" in said, said

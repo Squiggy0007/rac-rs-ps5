@@ -201,9 +201,10 @@ pub fn run(window: Arc<Window>, out: &str) {
 		let mv = mid.create_view(&Default::default());
 		if let Some(core) = screen.ps5().core().filter(|_| on) {
 			let mut c = lock(core);
-			blit.copy(&device, &mut enc, &mv, &c.hudless.create_view(&Default::default()));
+			c.to_hudless.copy(&device, &mut enc, &mv, &c.hudless.create_view(&Default::default())); // COPY=1: the copy, else the upscaler's own picture
 			let p = PrepIn { render, jitter: [jx, jy], reset: n == 0, far: 1000.0, fov_y: 1.0, eye: [0.0; 3], fwd: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0] };
-			let raw = c.prepare(&mut enc, &depth, &motion, true, &p).expect("prepare");
+			let plain = if std::env::var("COPY").is_ok() { c.hudless.clone() } else { mid.clone() };
+			let raw = c.prepare(&mut enc, &depth, &motion, Some(plain), &p).expect("prepare");
 			cuts.raw(&device, &mut enc, raw);
 		}
 		blit.copy(&device, &mut enc, &mv, &frame.texture().create_view(&Default::default()));
@@ -219,7 +220,7 @@ pub fn run(window: Arc<Window>, out: &str) {
 		if let Some(core) = screen.ps5().core().filter(|_| on) {
 			let (g, h) = {
 				let c = lock(core);
-				(c.gen_tex.clone(), c.history)
+				(c.gen_tex[c.slot].clone(), c.history)
 			};
 			assert!(h, "frame {n} has a history");
 			if n == 5 || n == frames - 1 {

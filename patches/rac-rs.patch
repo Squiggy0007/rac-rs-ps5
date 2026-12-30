@@ -708,20 +708,109 @@ index d3c9d2c..79abfde 100644
  		}
  		out
  	}
+diff --git a/rac-rs/src/engine/texpack/index.rs b/rac-rs/src/engine/texpack/index.rs
+index ce1c54c..1b45c19 100644
+--- a/rac-rs/src/engine/texpack/index.rs
++++ b/rac-rs/src/engine/texpack/index.rs
+@@ -73,6 +73,10 @@ impl PackIndex {
+ 	/// result does not depend on the file system.
+ 	pub fn scan_dir(&mut self, dir: &Path, mod_idx: usize) -> ScanStats {
+ 		let mut st = ScanStats::default();
++		for path in super::onefile::open(dir) {
++			let fname = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
++			self.found(path, &fname, mod_idx, &mut st);
++		}
+ 		self.scan(dir, mod_idx, &mut st, 0);
+ 		st
+ 	}
+@@ -91,17 +95,24 @@ impl PackIndex {
+ 				continue;
+ 			}
+ 			let fname = e.file_name().to_string_lossy().into_owned();
+-			match name::parse_file_name(&fname) {
+-				Some((n, ext)) => {
+-					if self.insert(n, PackFile { path, ext, mod_idx }) {
+-						st.added += 1;
+-					} else {
+-						st.duplicates += 1;
+-					}
++			if depth == 0 && fname == super::onefile::NAME {
++				continue;
++			}
++			self.found(path, &fname, mod_idx, st);
++		}
++	}
++
++	fn found(&mut self, path: PathBuf, fname: &str, mod_idx: usize, st: &mut ScanStats) {
++		match name::parse_file_name(fname) {
++			Some((n, ext)) => {
++				if self.insert(n, PackFile { path, ext, mod_idx }) {
++					st.added += 1;
++				} else {
++					st.duplicates += 1;
+ 				}
+-				None if name::ext_of(&fname).is_some() && name::mip_dump_level(&fname).is_some() => st.mip_dumps += 1,
+-				None => st.other += 1,
+ 			}
++			None if name::ext_of(fname).is_some() && name::mip_dump_level(fname).is_some() => st.mip_dumps += 1,
++			None => st.other += 1,
+ 		}
+ 	}
+ }
+diff --git a/rac-rs/src/engine/texpack/mod.rs b/rac-rs/src/engine/texpack/mod.rs
+index 3acf2d3..4ebb3d3 100644
+--- a/rac-rs/src/engine/texpack/mod.rs
++++ b/rac-rs/src/engine/texpack/mod.rs
+@@ -53,6 +53,7 @@ pub mod levelrule;
+ pub mod mods;
+ pub use rac_formats::texname as name;
+ pub mod names;
++pub mod onefile;
+ pub mod png;
+ pub mod prepared;
+ pub mod repl;
+diff --git a/rac-rs/src/engine/texpack/repl.rs b/rac-rs/src/engine/texpack/repl.rs
+index b54fe36..24ec2d5 100644
+--- a/rac-rs/src/engine/texpack/repl.rs
++++ b/rac-rs/src/engine/texpack/repl.rs
+@@ -275,7 +275,7 @@ pub(super) fn load_file(f: &PackFile) -> Result<Image, String> {
+ 	#[cfg(test)]
+ 	tests::LOADS_HERE.with(|c| c.set(c.get() + 1));
+ 	let name = f.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+-	let bytes = std::fs::read(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))?;
++	let bytes = super::onefile::read(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))?;
+ 	let decoded = guard::guarded(|| match f.ext {
+ 		Ext::Dds => dds::load(&bytes),
+ 		Ext::Png => super::png::load(&bytes),
+@@ -390,11 +390,7 @@ pub(super) fn peek_file(f: &PackFile) -> Option<(u32, u32, dds::Fmt)> {
+ /// planner has to count: texconv / Compressonator BC7 almost never has alpha exactly 255 everywhere, so the loader turns it into RGBA8
+ /// (and a file that does stay BC7 only makes the plan too careful).
+ fn peek_head(f: &PackFile) -> Option<(u32, u32, dds::Fmt, u32)> {
+-	use std::io::Read;
+-	let mut head = Vec::with_capacity(dds::PEEK_BYTES);
+-	let file = std::fs::File::open(&f.path).ok()?;
+-	let len = file.metadata().ok()?.len();
+-	file.take(dds::PEEK_BYTES as u64).read_to_end(&mut head).ok()?;
++	let (head, len) = super::onefile::head(&f.path, dds::PEEK_BYTES).ok()?;
+ 	match f.ext {
+ 		Ext::Dds => dds::peek(&head).map(|(w, h, fmt)| {
+ 			let fmt = if fmt == dds::Fmt::Bc7 && super::bc7alpha::bc7_may_decode(&head) { dds::Fmt::Rgba8 } else { fmt };
 diff --git a/rac-rs/src/engine/viewer.rs b/rac-rs/src/engine/viewer.rs
-index bc7331c..6484232 100644
+index bc7331c..41bbfe8 100644
 --- a/rac-rs/src/engine/viewer.rs
 +++ b/rac-rs/src/engine/viewer.rs
-@@ -57,6 +57,8 @@ pub mod profile; pub(crate) mod passtime; pub(crate) mod levelstats; pub(crate)
+@@ -57,6 +57,10 @@ pub mod profile; pub(crate) mod passtime; pub(crate) mod levelstats; pub(crate)
  pub mod pace; pub mod test_clock;
  pub(crate) mod presenter; pub(crate) mod fgen; pub use fgen::choice as fgen_choice; pub use fgen::follow as fgen_follow; pub(crate) mod qdefer; use presenter::GatedQueue; pub(crate) mod gpu_errors;
  pub mod fardraw;
++#[cfg(target_vendor = "sie")]
++pub use fgen::ps5::still as fgen_still;
 +#[cfg(ps5_host)]
 +pub use fgen::ps5::ps5_test; // [Test] ps5port/fsr/hosttest
  
  pub(crate) mod projection;
  pub mod targets; pub mod scene_msaa; // [PC] lane noaa: the scene's sample count (1 with an upscaler and the MSAA row Off)
-@@ -1333,6 +1335,10 @@ pub struct Gpu {
+@@ -1333,6 +1337,10 @@ pub struct Gpu {
  	pub hud: Vec<Quad>,
  	/// Retail mode: the GS overlay texture (width, rows), its bind group (`RETAIL_OV_TEX`) and the persistent staging buffer of its upload (gpu/ovwrite.rs).
  	pub retail_ov: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32, Option<wgpu::Buffer>)>,
@@ -732,6 +821,118 @@ index bc7331c..6484232 100644
  	/// The sharp HUD picture laid over `retail_ov` (width, rows; `RETAIL_HD_TEX`); None: only the overlay.
  	pub retail_hd: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
  	/// The menu art picture (width, rows; `MENU_ART_TEX`, `set_menu_art`); None: no modern page lays one over the world.
+diff --git a/rac-rs/src/engine/viewer/bindless.rs b/rac-rs/src/engine/viewer/bindless.rs
+index 1bfd906..8b77725 100644
+--- a/rac-rs/src/engine/viewer/bindless.rs
++++ b/rac-rs/src/engine/viewer/bindless.rs
+@@ -58,6 +58,36 @@ pub(super) struct Bindless {
+ 	pub worldz: Option<super::worldz::WorldZ>,
+ 	/// The frame's indirect draw arguments and their capacity (None: one `draw_indexed` per draw).
+ 	pub indirect: Option<(wgpu::Buffer, usize)>,
++	/// [PC] speed: per indirect argument of the frame whether its draw is metal (`METAL_BIT`; `multi_draw_metal`).
++	pub metal: Vec<bool>,
++}
++
++/// metalfx.rs `DRAW_FLAG` as it lies in `first_instance`.
++const METAL_BIT: u32 = crate::viewer::metalfx::DRAW_FLAG >> 4;
++
++/// Fewer non-metal draws in a row than this stay with the metal draws around them (the On set draws them the same way): no pipeline
++/// switch for a handful of draws.
++const MIN_PLAIN: usize = 8;
++
++/// Splits the `n` draws from `at` into (first, count, metal) parts, in order: runs of at least `MIN_PLAIN` non-metal draws (or the whole
++/// list without any metal) are plain, everything else counts as metal.
++fn metal_parts(metal: &[bool], at: usize, n: usize) -> Vec<(usize, usize, bool)> {
++	let mut out: Vec<(usize, usize, bool)> = Vec::new();
++	let mut i = at;
++	while i < at + n {
++		let m = metal.get(i).copied().unwrap_or(true);
++		let mut e = i + 1;
++		while e < at + n && metal.get(e).copied().unwrap_or(true) == m {
++			e += 1;
++		}
++		let m = m || (e - i < MIN_PLAIN && e - i < n);
++		match out.last_mut() {
++			Some(l) if l.2 == m => l.1 += e - i,
++			_ => out.push((i, e - i, m)),
++		}
++		i = e;
++	}
++	out
+ }
+ 
+ /// One list's multi-draw runs: (cull mode, byte offset into the indirect buffer, draw count).
+@@ -104,6 +134,7 @@ impl Bindless {
+ 			// [PC] lane tpre: the tie pre-pass's maker (pipelines built on the first frame that takes it; Vulkan + NVIDIA only).
+ 			tiez: (multi && super::tiez::backend_ok(ai)).then(|| super::tiez::TieZ::new(super::tiez::Maker { device: device.clone(), layout: bl.layout.clone(), src, format, depth_format })),
+ 			worldz: None,
++			metal: Vec::new(),
+ 			indirect: multi.then(|| (device.create_buffer(&wgpu::BufferDescriptor { label: Some("indirect draws"), size: 20 * 1024, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), 1024)),
+ 		}
+ 	}
+@@ -129,6 +160,8 @@ impl Bindless {
+ 
+ 	/// Writes this frame's indirect arguments (growing the buffer to the next power of two).
+ 	pub(super) fn write_args(&mut self, device: &wgpu::Device, queue: &GatedQueue, args: &[[u32; 5]]) {
++		self.metal.clear();
++		self.metal.extend(args.iter().map(|a| a[4] & METAL_BIT != 0));
+ 		let Some((buf, cap)) = &mut self.indirect else { return };
+ 		if args.len() > *cap {
+ 			*cap = args.len().next_power_of_two();
+@@ -141,10 +174,23 @@ impl Bindless {
+ 
+ 	/// Draws `runs` (`push_args`) with the opaque pipelines of their cull mode, or with `fixed` for every run.
+ 	pub(super) fn multi_draw(&self, pass: &mut wgpu::RenderPass, runs: &Runs, fixed: Option<&wgpu::RenderPipeline>) {
++		self.multi_draw_metal(pass, runs, |metal, cull| fixed.unwrap_or_else(|| if cull == 0 { self.pipeline.for_metal(metal) } else { &self.pipeline_cull.for_metal(metal)[cull as usize - 1] }));
++	}
++
++	/// [PC] speed: draws `runs` in their order with `pick(metal, cull mode)`, each run split where the draws' metal flag changes
++	/// (`metal_parts`; metalpipe.rs `Pipes::for_metal`).
++	pub(super) fn multi_draw_metal<'a>(&self, pass: &mut wgpu::RenderPass, runs: &Runs, pick: impl Fn(bool, u8) -> &'a wgpu::RenderPipeline) {
+ 		let Some((buf, _)) = &self.indirect else { return };
++		let mut last: Option<*const wgpu::RenderPipeline> = None;
+ 		for &(cull, off, n) in runs {
+-			pass.set_pipeline(fixed.unwrap_or(if cull == 0 { &self.pipeline } else { &self.pipeline_cull[cull as usize - 1] }));
+-			pass.multi_draw_indexed_indirect(buf, off, n);
++			for (at, count, metal) in metal_parts(&self.metal, (off / 20) as usize, n as usize) {
++				let p = pick(metal, cull);
++				if last != Some(p as *const _) {
++					pass.set_pipeline(p);
++					last = Some(p as *const _);
++				}
++				pass.multi_draw_indexed_indirect(buf, at as u64 * 20, count as u32);
++			}
+ 		}
+ 	}
+ 
+@@ -182,6 +228,27 @@ pub(super) fn array_group(layout: &wgpu::BindGroupLayout, device: &wgpu::Device,
+ 
+ #[cfg(test)]
+ mod tests {
++	/// The parts cover the run's draws once, in order; a metal draw is never in a plain part.
++	#[test]
++	fn metal_parts_keep_the_order_and_every_metal_draw() {
++		let mut s = 0x1234_5678u32;
++		for case in 0..200usize {
++			let m: Vec<bool> = (0..300).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 24) < case as u32 }).collect();
++			let (at, n) = (case % 17, 1 + case);
++			let p = super::metal_parts(&m, at, n);
++			let mut next = at;
++			for &(i, c, metal) in &p {
++				assert!(i == next && c > 0);
++				next += c;
++				assert!(metal || m[i..i + c].iter().all(|x| !x));
++			}
++			assert_eq!(next, at + n);
++			assert!(p.windows(2).all(|w| w[0].2 != w[1].2));
++		}
++		assert_eq!(super::metal_parts(&[false; 3], 0, 3), [(0, 3, false)], "a short list without metal is plain");
++		assert_eq!(super::METAL_BIT, 1 << 12);
++	}
++
+ 	#[test]
+ 	fn shader_source_rewrites_every_texture_read() {
+ 		let s = super::shader_source(&super::volfog::soft::level_source(super::super::SHADER, false));
 diff --git a/rac-rs/src/engine/viewer/fgen/choice.rs b/rac-rs/src/engine/viewer/fgen/choice.rs
 index b0f5eb7..a60053c 100644
 --- a/rac-rs/src/engine/viewer/fgen/choice.rs
@@ -1010,6 +1211,73 @@ index 4c6eba6..3a5d634 100644
  			drop(_t);
  			super::profile::lap(super::profile::Phase::Present);
  		}
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/pass_post.rs b/rac-rs/src/engine/viewer/gpu/draw/pass_post.rs
+index c0a80ff..d24819f 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/pass_post.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/pass_post.rs
+@@ -114,6 +114,7 @@ impl Gpu {
+ 		self.post.composite(&self.device, &self.queue, &mut enc, &self.msaa, gi_level, grade);
+ 		cuts.cut(&self.device, &mut enc, "f_post");
+ 		self.rain_late(enc, u.view_proj); // [b139 RW] the Enhanced rain over the finished picture (water cover and grade are done)
++		self.upscale.set_out(view, rs); // [PS5] upscale/slot.rs: the HUD straight into the frame's picture
+ 		self.upscale_encode(enc, cuts); // [PC] RAC_UPSCALE_PREP (upscale.rs): the upscaler inputs (+ object motion), where ReShade takes its own
+ 		Some(self.hud_pass(enc, cuts, view, rs))
+ 	}
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/pass_shrubs.rs b/rac-rs/src/engine/viewer/gpu/draw/pass_shrubs.rs
+index aca27af..b18d95f 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/pass_shrubs.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/pass_shrubs.rs
+@@ -23,8 +23,8 @@ impl Gpu {
+ 						pass.set_bind_group(1, tex_array, &[]);
+ 						let (_, opaque, faded) = multi.as_ref().unwrap();
+ 						bl.multi_draw(&mut pass, opaque, None);
+-						for p in bl.shrub_faded.iter() {
+-							bl.multi_draw(&mut pass, faded, Some(p));
++						for k in 0..bl.shrub_faded.len() {
++							bl.multi_draw_metal(&mut pass, faded, |metal, _| &bl.shrub_faded.for_metal(metal)[k]);
+ 						}
+ 					}
+ 					Some((bl, tex_array)) => {
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/pass_world.rs b/rac-rs/src/engine/viewer/gpu/draw/pass_world.rs
+index 000550f..c216e9d 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/pass_world.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/pass_world.rs
+@@ -161,6 +161,22 @@ impl Gpu {
+ 				// The moby batches (marker, props, clipped props, debris) carry the material's TEX1 K word as the first instance
+ 				// (`moby_word`); the world and tfrag batches keep theirs (the tfrag pass reads its own word from it).
+ 				let moby_pass = matches!(bi, 3 | 4 | 5 | 6);
++				if matches!(bi, 0 | 1 | 8) {
++					// [PC] speed: the static world's draws without the metal flag take the set without the metal code (metalpipe.rs
++					// `Pipes::for_metal`: the same picture); the draw order is unchanged.
++					let mut last: Option<*const wgpu::RenderPipeline> = None;
++					for d in draws {
++						let metal = d.inst & crate::viewer::metalfx::DRAW_FLAG != 0;
++						let p = if d.cull != 0 { &cull.for_metal(metal)[d.cull as usize - 1] } else { pipeline.for_metal(metal) };
++						if last != Some(p as *const _) {
++							pass.set_pipeline(p);
++							last = Some(p as *const _);
++						}
++						pass.set_bind_group(1, &scene.bind_groups[d.texture], &[]);
++						pass.draw_indexed(d.start..d.start + d.count, 0, d.inst..d.inst + 1);
++					}
++					continue;
++				}
+ 				for d in draws {
+ 					if d.cull != 0 {
+ 						pass.set_pipeline(&cull[d.cull as usize - 1]);
+diff --git a/rac-rs/src/engine/viewer/gpu/draw/passes.rs b/rac-rs/src/engine/viewer/gpu/draw/passes.rs
+index 50e609f..6f8ed35 100644
+--- a/rac-rs/src/engine/viewer/gpu/draw/passes.rs
++++ b/rac-rs/src/engine/viewer/gpu/draw/passes.rs
+@@ -145,7 +145,7 @@ impl Gpu {
+ 			if (rs || self.upscale.active() || grade) && !post_on {
+ 				drop(pass); crate::viewer::scene_msaa::flush(enc); // lane noaa: resolve copies at 1 sample
+ 				if grade { self.grade_encode(enc, &self.msaa); } // [PC] before ReShade and the frame generation inputs (upscale_encode)
+-				if rs || self.upscale.active() { self.upscale_encode(enc, cuts); }
++				if rs || self.upscale.active() { self.upscale.set_out(view, rs); self.upscale_encode(enc, cuts); }
+ 				pass = self.hud_pass(enc, cuts, view, rs);
+ 			}
+ 			drop(sp_post);
 diff --git a/rac-rs/src/engine/viewer/gpu/draw/prepare.rs b/rac-rs/src/engine/viewer/gpu/draw/prepare.rs
 index 6851184..4b3cc1a 100644
 --- a/rac-rs/src/engine/viewer/gpu/draw/prepare.rs
@@ -1117,6 +1385,24 @@ index ce6df30..978cc59 100644
  /// The frames in flight the swapchain asks for: 3 on DirectX 12 (module doc), wgpu's 2 elsewhere.
  pub(super) fn frame_latency(backend: wgpu::Backend, env: Option<u32>, wgpu_default: u32) -> u32 {
  	match env {
+diff --git a/rac-rs/src/engine/viewer/gpu/reshade.rs b/rac-rs/src/engine/viewer/gpu/reshade.rs
+index 6cb44cb..77dcbc6 100644
+--- a/rac-rs/src/engine/viewer/gpu/reshade.rs
++++ b/rac-rs/src/engine/viewer/gpu/reshade.rs
+@@ -299,9 +299,12 @@ impl Gpu {
+ 		let load = if on.is_some() { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
+ 		// [PC] RAC_UPSCALE (upscale/slot.rs): the upscaler's window-size MSAA colour and depth instead of the scene's.
+ 		let (msaa, depth) = self.upscale.hud_targets().unwrap_or((&self.msaa, &self.depth));
++		// [PS5] The upscaled picture is in `view` already (slot.rs `set_out`): the HUD goes straight onto it.
++		let own = msaa.texture() == view.texture();
++		let (resolve, store) = if own { (None, wgpu::StoreOp::Store) } else { (Some(view), wgpu::StoreOp::Discard) };
+ 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+ 			label: Some("hud"),
+-			color_attachments: &[Some(crate::viewer::scene_msaa::att(msaa, Some(view), wgpu::Operations { load, store: wgpu::StoreOp::Discard }))], // lane noaa: 1 sample = copy (flushed in draw.rs)
++			color_attachments: &[Some(crate::viewer::scene_msaa::att(msaa, resolve, wgpu::Operations { load, store }))], // lane noaa: 1 sample = copy (flushed in draw.rs)
+ 			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+ 				view: depth,
+ 				depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
 diff --git a/rac-rs/src/engine/viewer/gpu/setup.rs b/rac-rs/src/engine/viewer/gpu/setup.rs
 index 26b8f36..b411519 100644
 --- a/rac-rs/src/engine/viewer/gpu/setup.rs
@@ -1162,8 +1448,78 @@ index e2ddc90..cd72352 100644
  }
  
  // What the camera saw last frame straight along direction r (the scene "at infinity" that way: a far wall, the sky through a
+diff --git a/rac-rs/src/engine/viewer/metalpipe.rs b/rac-rs/src/engine/viewer/metalpipe.rs
+index 5064891..d224d84 100644
+--- a/rac-rs/src/engine/viewer/metalpipe.rs
++++ b/rac-rs/src/engine/viewer/metalpipe.rs
+@@ -191,6 +191,22 @@ pub(crate) enum Op {
+ }
+ 
+ impl<T: Send + Sync + 'static> Pipes<T> {
++	/// [PC] speed: the current pass's set for a draw whose metal flag (metalfx.rs `DRAW_FLAG`) is `metal`. A draw without the flag never
++	/// runs `metal_look` (it returns at the flag), so in a Metal On pass it takes the Off set: the same colour without the metal code's
++	/// registers (AMD RDNA2, measured with RADV's compiler: 80 -> 48 VGPRs a pixel, 96 -> 56 for `fs`: more waves in flight). The two
++	/// sets' vertex stages compute the position with the same instructions (the constants are the fragment stage's), so depth ties
++	/// between draws fall as before. Until the pool has built the Off set (queued here) the On set draws, as before.
++	pub(crate) fn for_metal(&self, metal: bool) -> &T {
++		let s = set_of(on(), fls());
++		if !metal && s & 1 != 0 {
++			if let Some(t) = self.inner.sets[s ^ 1].get() {
++				return t;
++			}
++			self.queue(s ^ 1, None);
++		}
++		self.get(s)
++	}
++
+ 	/// Queues the background build (pipewarm.rs) of the sets of `group(metal, fire)`, once per set.
+ 	pub(crate) fn prewarm(&self, metal: bool, fire: bool) {
+ 		self.prewarm_in(metal, fire, None);
+diff --git a/rac-rs/src/engine/viewer/mirror.rs b/rac-rs/src/engine/viewer/mirror.rs
+index 5ce9193..5371769 100644
+--- a/rac-rs/src/engine/viewer/mirror.rs
++++ b/rac-rs/src/engine/viewer/mirror.rs
+@@ -256,7 +256,8 @@ impl Gpu {
+ 	/// (0..`MAX_MIRRORS`); each has its own uniform buffer, as all passes of a frame go in one submit.
+ 	#[allow(clippy::too_many_arguments)]
+ 	pub(super) fn draw_mirror(&self, enc: &mut wgpu::CommandEncoder, scene: &Scene, u: &Uniforms, h: f32, k: usize, target: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView), ties: Option<&super::bindless::Runs>) {
+-		let scis = self.waterfx.mirror_scissor(target.0); // [PC] perf (build 118 C4): only what fs_water's mirror taps can reach
++		if self.waterfx.mirror_unread(k) { return; } // [PS5 W2] no water in view lies on this plane: nothing reads the layer
++		let scis = self.waterfx.mirror_scissor(k, target.1); // [PC] perf (build 118 C4): only what fs_water's mirror taps can reach
+ 		self.mirror_copy(enc, scene, u, (h, h), &self.mirror[k], target, ties, ("water mirror", scis));
+ 	}
+ 
+@@ -296,11 +297,14 @@ impl Gpu {
+ 		// calmed the sea for SHORE_D1 round him wherever no bed is seen, so no wave ever reached him (Pokitaru, user 2026-10-24).
+ 		let split = split.or_else(|| (scene.marker_shown && self.waterfx.shore_split()).then(|| (if scene.props_shown { scene.props_live_draws(|_| true) } else { Vec::new() }, Vec::new())));
+ 		// [PC] perf (build 118 C4): the bed cut to the water's rectangle (`waterfx/scissor.rs`; full on a geometric sea, whose shore
+-		// map reads all of it); the first pass of a split bed stays whole.
+-		let scis = self.waterfx.bed_scissor(target.0);
++		// map reads all of it); a split bed's first pass too (whole on a geometric sea, the only reader of the rest).
++		// [PS5 W2] Sized from the resolve: at 1 sample the MSAA colour is a 1 x 1 stand-in (setup.rs), whose rectangle left all but one
++		// texel of the bed and the mirrors undrawn.
++		if self.waterfx.bed_unread() { return; }
++		let scis = self.waterfx.bed_scissor(target.1);
+ 		match &split {
+ 			Some((still, moving)) => {
+-				self.draw_copy(enc, scene, &self.bed, u, target, ties, (None, None), Part::Still(still));
++				self.draw_copy(enc, scene, &self.bed, u, target, ties, (None, scis), Part::Still(still));
+ 				self.waterfx.sea_waves(enc);
+ 				self.draw_copy(enc, scene, &self.bed, u, target, ties, (None, scis), Part::Moving(moving));
+ 			}
+@@ -338,8 +342,9 @@ impl Gpu {
+ 			occlusion_query_set: None,
+ 			multiview_mask: None,
+ 		});
+-		pass.set_bind_group(0, &with.bind, &[]);
+ 		if let Some([x, y, w, h]) = scis { pass.set_scissor_rect(x, y, w, h); } // [PC] perf C4 (`waterfx/scissor.rs`)
++		if first && !mirror { self.waterfx.lay_dry(&mut pass); } // [PS5 W2] the bed's tiles nobody reads (`waterfx/bed_dry.rs`)
++		pass.set_bind_group(0, &with.bind, &[]);
+ 		// The mirror flips the winding: front-face culling becomes back-face culling and back.
+ 		let flip = |c: u8| if mirror { 2 - c as usize } else { c as usize - 1 };
+ 		if first && !probe("sky") {
 diff --git a/rac-rs/src/engine/viewer/pace.rs b/rac-rs/src/engine/viewer/pace.rs
-index 65b0bae..bc57224 100644
+index 65b0bae..ccf0374 100644
 --- a/rac-rs/src/engine/viewer/pace.rs
 +++ b/rac-rs/src/engine/viewer/pace.rs
 @@ -27,6 +27,8 @@ pub struct Pace {
@@ -1184,7 +1540,7 @@ index 65b0bae..bc57224 100644
  	}
  
  	/// End of a redraw: sleeps until this frame's slot is over. `fifo`: the swapchain is vsynced; `lockstep`: `Retail::lockstep`.
-@@ -92,9 +94,35 @@ impl Pace {
+@@ -92,9 +94,39 @@ impl Pace {
  			self.made_for = made_for;
  			self.checked = Some(now);
  			let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60000);
@@ -1202,12 +1558,16 @@ index 65b0bae..bc57224 100644
 +			let real = {
 +				unsafe extern "C" {
 +					fn wsi_videoout_set_flip_rate(rate: i32) -> i32;
++				fn ps5_display_vrr() -> i32;
 +				}
 +				let even = made_for.3 <= 1 && hz >= 100 && self.env.is_none() && matches!(made_for.0, 0 | 60);
++				// With VRR the display follows the pictures: told to hold each for two refreshes it held them for three (40 a second).
++				// SAFETY: reads a number.
++				let hold = even && unsafe { ps5_display_vrr() } == 0;
 +				// SAFETY: a call into the driver, which locks what it touches.
-+				let r = unsafe { wsi_videoout_set_flip_rate(even as i32) };
++				let r = unsafe { wsi_videoout_set_flip_rate(hold as i32) };
 +				if r != 0 {
-+					eprintln!("pace: flip rate {}: {r:#x}", even as i32);
++					eprintln!("pace: flip rate {}: {r:#x}", hold as i32);
 +				}
 +				if made_for.3 <= 1 && even { 60 } else { real }
 +			};
@@ -1221,7 +1581,7 @@ index 65b0bae..bc57224 100644
  		}
  		let Some(period) = self.period else {
  			self.next = None;
-@@ -113,6 +141,14 @@ impl Pace {
+@@ -113,6 +145,14 @@ impl Pace {
  	}
  }
  
@@ -1236,7 +1596,7 @@ index 65b0bae..bc57224 100644
  #[cfg(test)]
  mod tests {
  	use super::*;
-@@ -163,10 +199,11 @@ mod tests {
+@@ -163,10 +203,11 @@ mod tests {
  	fn fifo_slots_are_whole_refresh_intervals_or_the_plain_period() {
  		// (refresh mHz, limit, whole intervals per frame; 0 = no sleep; u64::MAX = plain 1/limit)
  		const PLAIN: u64 = u64::MAX;
@@ -1444,11 +1804,193 @@ index 4b9dfeb..470585b 100644
  	let c = vp * vec4<f32>(r, 0.0);
  	var e = c.xy / max(c.w, 1e-4);
  	var trust = 0.0;
+diff --git a/rac-rs/src/engine/viewer/sunrecv.wgsl b/rac-rs/src/engine/viewer/sunrecv.wgsl
+index 4bfb16f..e301d60 100644
+--- a/rac-rs/src/engine/viewer/sunrecv.wgsl
++++ b/rac-rs/src/engine/viewer/sunrecv.wgsl
+@@ -11,11 +11,43 @@ fn sun_tile_at(uv: vec2<f32>, k: i32) -> vec2<f32> {
+ 	return textureLoad(sun_tile, t, k, 0).xy;
+ }
+ 
++fn sun_tap(x: f32, y: f32, layer: i32, z: f32) -> f32 {
++	return textureSampleCompareLevel(sun_map, sun_cmp, vec2<f32>(x, y), layer, z);
++}
++
+ // One map layer at map point uv, receiver depth z: the blocked fraction (High: 4x4 hardware PCF taps half a texel off the grid: a
+ // smooth 5-texel edge instead of 3x3's stair steps; Medium 3x3, Low 2x2: u.sun_q.x is the kernel side).
+ fn sun_pcf(uv: vec2<f32>, layer: i32, z: f32) -> f32 {
+ 	let ts = 1.0 / u.sun_bias.w;
+ 	let n = i32(u.sun_q.x);
++	// [PC] speed: the 4x4 and 3x3 kernels in 9 and 4 taps. n bilinear taps one texel apart weigh n + 1 texels per axis with
++	// (1 - f, 1, .., 1, f); a bilinear tap placed between two texels reads both at once, so each pair is one tap: the same texels, the
++	// same weights (only the sampler's 1/256 steps round differently: under 1/255 of the shadow).
++	let t = uv * u.sun_bias.w;
++	if (n == 4) {
++		let b = floor(t) - 2.0;
++		let f = t - floor(t);
++		let c0 = (b + 0.5 + 1.0 / (2.0 - f)) * ts;
++		let c1 = (b + 3.0) * ts;
++		let c2 = (b + 4.5) * ts;
++		let w = 2.0 - f;
++		let r0 = w.x * sun_tap(c0.x, c0.y, layer, z) + 2.0 * sun_tap(c1.x, c0.y, layer, z) + f.x * sun_tap(c2.x, c0.y, layer, z);
++		let r1 = w.x * sun_tap(c0.x, c1.y, layer, z) + 2.0 * sun_tap(c1.x, c1.y, layer, z) + f.x * sun_tap(c2.x, c1.y, layer, z);
++		let r2 = w.x * sun_tap(c0.x, c2.y, layer, z) + 2.0 * sun_tap(c1.x, c2.y, layer, z) + f.x * sun_tap(c2.x, c2.y, layer, z);
++		return clamp(1.0 - (w.y * r0 + 2.0 * r1 + f.y * r2) / 16.0, 0.0, 1.0);
++	}
++	if (n == 3) {
++		let s = t - 0.5;
++		let b = floor(s) - 1.0;
++		let f = s - floor(s);
++		let w0 = 2.0 - f;
++		let w1 = 1.0 + f;
++		let c0 = (b + 0.5 + 1.0 / w0) * ts;
++		let c1 = (b + 2.5 + f / w1) * ts;
++		let r0 = w0.x * sun_tap(c0.x, c0.y, layer, z) + w1.x * sun_tap(c1.x, c0.y, layer, z);
++		let r1 = w0.x * sun_tap(c0.x, c1.y, layer, z) + w1.x * sun_tap(c1.x, c1.y, layer, z);
++		return clamp(1.0 - (w0.y * r0 + w1.y * r1) / 9.0, 0.0, 1.0);
++	}
+ 	let h = (u.sun_q.x - 1.0) * 0.5;
+ 	var lit = 0.0;
+ 	for (var y = 0; y < n; y++) {
+diff --git a/rac-rs/src/engine/viewer/targets.rs b/rac-rs/src/engine/viewer/targets.rs
+index d166732..5de1d94 100644
+--- a/rac-rs/src/engine/viewer/targets.rs
++++ b/rac-rs/src/engine/viewer/targets.rs
+@@ -53,7 +53,8 @@ pub(crate) fn msaa_view(device: &wgpu::Device, format: wgpu::TextureFormat, w: u
+ 			sample_count: msaa(),
+ 			dimension: wgpu::TextureDimension::D2,
+ 			format,
+-			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | super::scene_msaa::copy_usage(), // lane noaa: resolve copies at 1 sample
++			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | super::scene_msaa::copy_usage() // lane noaa: resolve copies at 1 sample
++				| if msaa() == 1 && cfg!(any(target_vendor = "sie", ps5_host)) { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() }, // [PS5] FSR reads it (upscale/slot.rs)
+ 			view_formats: &[],
+ 		})
+ 		.create_view(&Default::default())
+diff --git a/rac-rs/src/engine/viewer/tiez.rs b/rac-rs/src/engine/viewer/tiez.rs
+index 193668c..87e1920 100644
+--- a/rac-rs/src/engine/viewer/tiez.rs
++++ b/rac-rs/src/engine/viewer/tiez.rs
+@@ -29,7 +29,7 @@
+ //! Gate: `wanted` (RAC_TIEZ, RAC_TUNE tiez_ab), at the first tie batch of a pass.
+ 
+ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
+ /// The pre-pass entries, appended to the frame's bindless level text (`text`).
+ pub(super) const WGSL: &str = include_str!("tiez.wgsl");
+@@ -51,8 +51,21 @@ const NVIDIA: u32 = 0x10de;
+ 
+ /// The pre-pass exists only on Vulkan with an NVIDIA adapter (review finding 1: the fire module's quad sharing with helper lanes is
+ /// proven there only; DX12 pictures moved). Elsewhere `Bindless::tiez` is None and the tie batch never asks `wanted`.
++///
++/// [PS5] Also on the console (Mesa RADV, one GPU, one compiler), for frames that do not draw with the fire module (`fire_ok`): the
++/// quad sharing is then not in the frame's shaders at all. The remaining assumption (the same x / y / w per vertex, z within the bias) was
++/// checked on RADV's own output for this GPU generation (navi21): the position export of every pre-pass pipeline is the same
++/// expression, instruction for instruction, as the one of the main pipeline it stands for (`vs` ties and world, `vs_tfrag` terrain).
+ pub(super) fn backend_ok(ai: &wgpu::AdapterInfo) -> bool {
+-	ai.backend == wgpu::Backend::Vulkan && ai.vendor == NVIDIA
++	ai.backend == wgpu::Backend::Vulkan && (ai.vendor == NVIDIA || PS5)
++}
++
++/// The console build.
++pub(super) const PS5: bool = cfg!(target_vendor = "sie");
++
++/// Whether a frame may take a pre-pass: not a fire-module frame on the console (helper lanes in `subgroupBallot`: unproven there).
++pub(super) fn fire_ok(fire: bool) -> bool {
++	!fire || !PS5
+ }
+ 
+ /// The pre-pass module text of a frame: the main tie pipelines' text (`main`: the plain bindless source, or the fire module's text
+@@ -150,14 +163,27 @@ impl Maker {
+ 
+ /// The pre-pass: its maker and the two module variants, each built on the first frame that takes it (None = refused).
+ pub(crate) struct TieZ {
++	inner: Arc<Inner>,
++}
++
++struct Inner {
+ 	maker: Maker,
+ 	/// [plain, fire]
+ 	sets: [OnceLock<Option<Pipes>>; 2],
++	/// [PS5] Bit per variant: its background build was queued.
++	queued: AtomicU32,
++}
++
++impl Inner {
++	fn build(&self, fire: bool) -> &Option<Pipes> {
++		let d = &self.maker.device;
++		self.sets[fire as usize].get_or_init(|| super::pipe_guard::guard(d, super::pipe_guard::Effect::TieZ, || self.maker.build(fire)))
++	}
+ }
+ 
+ impl TieZ {
+ 	pub(super) fn new(maker: Maker) -> TieZ {
+-		TieZ { maker, sets: Default::default() }
++		TieZ { inner: Arc::new(Inner { maker, sets: Default::default(), queued: AtomicU32::new(0) }) }
+ 	}
+ 
+ 	/// The pipelines of variant `fire`, built now inside the build guard on first use; None once the driver refused one.
+@@ -165,8 +191,15 @@ impl TieZ {
+ 		if super::pipe_guard::off(super::pipe_guard::Effect::TieZ) {
+ 			return None;
+ 		}
+-		let d = &self.maker.device;
+-		self.sets[fire as usize].get_or_init(|| super::pipe_guard::guard(d, super::pipe_guard::Effect::TieZ, || self.maker.build(fire))).as_ref()
++		// [PS5] Built by the background pool: no stall in a level's first frame; until then the frame draws without the pre-pass.
++		if PS5 && self.inner.sets[fire as usize].get().is_none() {
++			if self.inner.queued.fetch_or(1 << fire as u32, Ordering::Relaxed) & (1 << fire as u32) == 0 {
++				let inner = self.inner.clone();
++				super::pipewarm::submit(Box::new(move || { inner.build(fire); }));
++			}
++			return None;
++		}
++		self.inner.build(fire).as_ref()
+ 	}
+ }
+ 
+@@ -198,7 +231,8 @@ pub(super) fn draw_ties(pass: &mut wgpu::RenderPass<'_>, bl: &super::bindless::B
+ 	if let Some(p) = tz.filter(|_| !owed) {
+ 		p.pre(pass, bl, runs);
+ 	}
+-	bl.multi_draw_set(pass, runs, &bl.tie[tp]);
++	// [PC] speed: the ties without the metal flag take the set without the metal code (metalpipe.rs `Pipes::for_metal`).
++	bl.multi_draw_metal(pass, runs, |metal, cull| &bl.tie.for_metal(metal)[tp][cull as usize]);
+ 	if let Some(p) = tz {
+ 		p.restore(pass);
+ 	}
+@@ -207,7 +241,7 @@ pub(super) fn draw_ties(pass: &mut wgpu::RenderPass<'_>, bl: &super::bindless::B
+ /// worldz.rs: the frame's tie pre-pass pipelines are built (or can be now); false = refused (the world pre-pass then draws nothing).
+ pub(super) fn pre_ready(bl: &super::bindless::Bindless) -> bool {
+ 	// RAC_TIEZ=0 also switches the world pre-pass's tie part off (review b118 B m1).
+-	mode() != 0 && bl.tiez.as_ref().and_then(|t| t.pipes(super::metalpipe::fls_fire())).is_some()
++	mode() != 0 && fire_ok(super::metalpipe::fls_fire()) && bl.tiez.as_ref().and_then(|t| t.pipes(super::metalpipe::fls_fire())).is_some()
+ }
+ 
+ /// worldz.rs `early`: the tie mark and Z passes ahead of the world batch (tie buffers and bind group 1 set by the caller);
+@@ -269,7 +303,7 @@ const AUTO_MIN_PX: u32 = 3_300_000;
+ /// Non-fire scenes split (faster where ties overdraw a lot, slower in light tie scenes, and the CPU cannot tell them apart), every
+ /// scene at DLSS Quality was within noise or slower.
+ fn auto(fire: bool, px: u32) -> bool {
+-	fire && px >= AUTO_MIN_PX
++	fire && fire_ok(fire) && px >= AUTO_MIN_PX
+ }
+ 
+ #[cfg(test)]
 diff --git a/rac-rs/src/engine/viewer/upscale.rs b/rac-rs/src/engine/viewer/upscale.rs
-index 42ae30e..fd6d63b 100644
+index 42ae30e..eca3b91 100644
 --- a/rac-rs/src/engine/viewer/upscale.rs
 +++ b/rac-rs/src/engine/viewer/upscale.rs
-@@ -376,13 +376,13 @@ impl Prep {
+@@ -221,6 +221,8 @@ pub(in crate::viewer) struct Prep {
+ 	dlss_row: u8,
+ 	sharp: f32,
+ 	cam: (f32, f32),
++	/// [PS5] The frame's own picture while the HUD is drawn straight into it (slot.rs `set_out`), else None: the slot's target.
++	out: Option<wgpu::TextureView>,
+ }
+ 
+ impl Prep {
+@@ -376,13 +378,13 @@ impl Prep {
  	}
  
  	/// [S2] Frame generation (fgen/frame.rs): the camera's far plane and vertical fov (radians) of this frame.
@@ -1599,6 +2141,737 @@ index d83de75..331d3c9 100644
  // ffx_upscale.h: FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, n)
  pub const CREATE_UPSCALE: u64 = EFFECT_ID_UPSCALE;
  pub const DISPATCH_UPSCALE: u64 = EFFECT_ID_UPSCALE | 0x01;
+diff --git a/rac-rs/src/engine/viewer/upscale/slot.rs b/rac-rs/src/engine/viewer/upscale/slot.rs
+index 757fc2c..a13d26a 100644
+--- a/rac-rs/src/engine/viewer/upscale/slot.rs
++++ b/rac-rs/src/engine/viewer/upscale/slot.rs
+@@ -12,6 +12,9 @@
+ use super::{slot_gpu, Prep};
+ use std::sync::OnceLock;
+ 
++/// Full-screen copies are left out where the picture can be used or drawn in place (`set_out`, `slot_encode`).
++const DIRECT: bool = cfg!(any(target_vendor = "sie", ps5_host));
++
+ /// Which upscaler runs in the slot.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Kind {
+@@ -132,6 +135,7 @@ impl Prep {
+ 	/// (colour, depth). Never `active` here: the option can change after the sizes were planned (gpu/rscale.rs `planned`).
+ 	pub(in crate::viewer) fn slot_begin(&mut self, device: &wgpu::Device, queue: &crate::viewer::presenter::GatedQueue, depth: &wgpu::TextureView, formats: (wgpu::TextureFormat, wgpu::TextureFormat), sizes: ((u32, u32), (u32, u32)), planned: Option<Setting>) {
+ 		let s = planned;
++		self.out = None;
+ 		self.slot_on = s.is_some();
+ 		self.ffx_on = false;
+ 		self.dlss_on = false;
+@@ -197,7 +201,28 @@ impl Prep {
+ 
+ 	/// The window-size MSAA colour and depth the HUD pass loads while the slot runs.
+ 	pub(in crate::viewer) fn hud_targets(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
+-		self.slot().map(|g| g.hud_targets())
++		self.slot().map(|g| {
++			let (colour, depth) = g.hud_targets();
++			(self.out.as_ref().unwrap_or(colour), depth)
++		})
++	}
++
++	/// [PS5] Before `upscale_encode`: at one sample the slot copies the upscaled picture straight into the frame's picture `view`, and
++	/// the HUD pass goes on there: one copy of the whole window less (the slot's own target was copied onto it after the HUD).
++	/// `rs`: ReShade starts the HUD pass from a picture of its own.
++	pub(in crate::viewer) fn set_out(&mut self, view: &wgpu::TextureView, rs: bool) {
++		let t = view.texture();
++		let fits = |g: &slot_gpu::SlotGpu| {
++			let hud = g.hud_targets().0.texture();
++			hud.sample_count() == 1 && t.sample_count() == 1 && t.format() == hud.format() && t.size() == hud.size()
++		};
++		self.out = (DIRECT && !rs && self.slot().is_some_and(fits)).then(|| view.clone());
++	}
++
++	/// [PS5] The window-size picture without the HUD, as the upscaler wrote it (None: no slot, or the copy grades it).
++	#[cfg(any(target_vendor = "sie", ps5_host))]
++	pub(in crate::viewer) fn plain(&self) -> Option<&wgpu::Texture> {
++		self.slot().filter(|_| self.grade.is_none()).and_then(|g| g.ffx_textures()).map(|t| t.1)
+ 	}
+ 
+ 	/// While the slot runs: its (render, window, HUD MSAA colour) sizes, for gpu/frame_sizes.rs.
+@@ -227,10 +252,15 @@ impl Prep {
+ 		let grade = self.grade.is_some();
+ 		let Some(g) = self.slot.as_ref().filter(|_| self.slot_on) else { return };
+ 		if !self.ffx_on && !self.dlss_on {
+-			g.encode_plain(device, enc, msaa, grade);
++			g.encode_plain(device, enc, msaa, grade, self.out.as_ref());
+ 			return;
+ 		}
+-		g.resolve(enc, msaa);
++		// [PS5] At one sample FSR reads the scene itself: no copy of it first.
++		let direct = DIRECT && self.ffx_on && msaa.texture().sample_count() == 1 && msaa.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING);
++		if !direct {
++			g.resolve(enc, msaa);
++		}
++		let input = if direct { msaa } else { g.input() };
+ 		g.mid_init(enc);
+ 		let f = super::ffx_frame::FrameIn { jitter: self.jitter, cut: self.reset, frame: self.frame, far: self.cam.0, fov_y: self.cam.1, sharp: self.sharp };
+ 		// One upscaler per frame: only the chosen one records, so FSR 3 and DLSS never both take the DX12 submit hook (review R16 F6).
+@@ -244,9 +274,10 @@ impl Prep {
+ 			}
+ 			(Some(ffx), None, Some(mg), Some((color, output))) => {
+ 				let (render, _) = g.sizes();
++				let color = if direct { input.texture() } else { color };
+ 				let opaque = self.opaque.as_ref().filter(|_| self.opaque_fresh.get()).map(|o| &o.1);
+ 				// Like with like (review R16 F2): the scene before post when the post passes ran (`alpha_copy`), else the resolved input.
+-				let after = self.alpha.as_ref().filter(|_| self.alpha_fresh.get()).map_or(g.input(), |a| &a.1);
++				let after = self.alpha.as_ref().filter(|_| self.alpha_fresh.get()).map_or(input, |a| &a.1);
+ 				// [b134 MV] The post chain's effect marks (fx_marks.rs). Without the opaque picture (Particles Original) the mask is the
+ 				// haze and the marks alone (the scene against itself), when either drew; else none (as before).
+ 				let (heat, marks) = (self.heat.take(), self.marks.take());
+@@ -261,9 +292,12 @@ impl Prep {
+ 			_ => false,
+ 		};
+ 		if !ran {
++			if direct {
++				g.resolve(enc, msaa);
++			}
+ 			g.scale(enc);
+ 		}
+-		g.copy(device, enc, grade);
++		g.copy(device, enc, grade, self.out.as_ref());
+ 	}
+ 
+ 	/// [PC] Brightness / Contrast (gpu/grade_pass.rs `grade_k`, upscale.rs `upscale_encode`): this frame's curve for the slot's copy,
+diff --git a/rac-rs/src/engine/viewer/upscale/slot_gpu.rs b/rac-rs/src/engine/viewer/upscale/slot_gpu.rs
+index 4026e49..f269e74 100644
+--- a/rac-rs/src/engine/viewer/upscale/slot_gpu.rs
++++ b/rac-rs/src/engine/viewer/upscale/slot_gpu.rs
+@@ -169,10 +169,10 @@ impl SlotGpu {
+ 
+ 	/// No upscaler recorded this frame: resolve, the plain scale and the copy (every target fully overwritten). `msaa` = the
+ 	/// scene's MSAA colour at the render size.
+-	pub(super) fn encode_plain(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, grade: bool) {
++	pub(super) fn encode_plain(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, msaa: &wgpu::TextureView, grade: bool, out: Option<&wgpu::TextureView>) {
+ 		self.resolve(enc, msaa);
+ 		self.scale(enc);
+-		self.copy(device, enc, grade);
++		self.copy(device, enc, grade, out);
+ 	}
+ 
+ 	/// The scene's samples averaged into the render-size picture (an empty pass that only resolves).
+@@ -200,15 +200,15 @@ impl SlotGpu {
+ 	}
+ 
+ 	/// `mid` into the window-size MSAA target the HUD pass loads, with the scene depth upsampled (nearest); `grade` = with the
+-	/// Brightness / Contrast curve (`write_grade` set it this frame).
+-	pub(super) fn copy(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, grade: bool) {
++	/// Brightness / Contrast curve (`write_grade` set it this frame). `out`: into this picture instead (slot.rs `set_out`).
++	pub(super) fn copy(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, grade: bool, out: Option<&wgpu::TextureView>) {
+ 		let (Some(t), Some(copy)) = (&self.targets, &self.copy) else { return };
+ 		let depth = wgpu::RenderPassDepthStencilAttachment {
+ 			view: &t.depth,
+ 			depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+ 			stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(crate::viewer::shadowvol::STENCIL_CLEAR), store: wgpu::StoreOp::Discard }),
+ 		};
+-		let mut p = pass(enc, "upscale copy", colour(&t.msaa, None, wgpu::LoadOp::Clear(wgpu::Color::BLACK)), Some(depth));
++		let mut p = pass(enc, "upscale copy", colour(out.unwrap_or(&t.msaa), None, wgpu::LoadOp::Clear(wgpu::Color::BLACK)), Some(depth));
+ 		p.set_pipeline(if grade { self.grade_pipe(device).unwrap_or(&self.copy_pipe) } else { &self.copy_pipe });
+ 		p.set_bind_group(0, copy, &[]);
+ 		p.draw(0..3, 0..1);
+diff --git a/rac-rs/src/engine/viewer/waterfx.rs b/rac-rs/src/engine/viewer/waterfx.rs
+index a83c0a1..6c853e1 100644
+--- a/rac-rs/src/engine/viewer/waterfx.rs
++++ b/rac-rs/src/engine/viewer/waterfx.rs
+@@ -77,6 +77,7 @@ mod setup;
+ mod passes;
+ mod tune;
+ mod scissor;
++mod bed_dry;
+ /// [PC] b127 W: the moby cover of the Enhanced water (R&C2): pass-b moby texels mark the frame alpha (`cover.rs`).
+ pub(in crate::viewer) mod cover;
+ 
+@@ -121,6 +122,8 @@ struct Targets {
+ 	dry: DryGroups,
+ 	/// [PC] The 4 x 4 minima of the bed depth (`bed_min.rs`), read by `fs_water` as `bedmin`.
+ 	bed_min: BedMinGroups,
++	/// [PS5 W2] The tiles without water, kept out of the bed (`bed_dry.rs`).
++	bed_dry: bed_dry::DryBed,
+ }
+ 
+ 
+@@ -175,6 +178,7 @@ pub(super) struct WaterFx {
+ 	p_grid: wgpu::RenderPipeline,
+ 	dry: DryTiles,
+ 	bed_min: BedMin,
++	bed_dry: bed_dry::BedDry,
+ 	p_shore: wgpu::ComputePipeline,
+ 	p_shore_keep: wgpu::ComputePipeline,
+ 	p_shore_h: wgpu::ComputePipeline,
+@@ -186,6 +190,8 @@ pub(super) struct WaterFx {
+ 	geo_draw: Option<(u32, u32)>,
+ 	/// [PC] perf (build 118 C4): this frame's scissor rectangles of the bed, mirror and shade passes (`scissor.rs`; default = full).
+ 	scis: scissor::Rects,
++	/// [PS5 W2] This frame has a sea drawn as effect quads: the only water `fs_ao_sea` changes (`shade`).
++	quad_sea: bool,
+ 	/// [PC] Geometric sea: per prop slot its last place and turn and the frames since it last moved (`track_props`), and the
+ 	/// slots that moved within SHORE_STILL frames (`shore_movers`).
+ 	shore_still: Vec<([f32; 6], u32)>,
+diff --git a/rac-rs/src/engine/viewer/waterfx/passes.rs b/rac-rs/src/engine/viewer/waterfx/passes.rs
+index eef3957..9bcf8c0 100644
+--- a/rac-rs/src/engine/viewer/waterfx/passes.rs
++++ b/rac-rs/src/engine/viewer/waterfx/passes.rs
+@@ -121,7 +121,9 @@ impl WaterFx {
+ 			wgeo: [g.sig, g.sigq, g.amp, g.len],
+ 			mirror2: [mirrors.get(1).copied().unwrap_or(0.0), mirrors.get(2).copied().unwrap_or(0.0), mirrors.len() as f32, super::cover::on() as u32 as f32 /* [b127 W] the moby cover (rim.rs moby_mark) */], lod: super::bed_min::lod_flags(super::far_lod::params(), !planes.is_empty()),
+ 		};
+-		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u)); self.scis = super::scissor::rects_for(&f.vp, draws, &u, (w, h), !planes.is_empty()); // [PC] perf C4
++		queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u)); self.scis = super::scissor::rects_for(&f.vp, draws, &u, (w, h), !planes.is_empty(), mirrors); // [PC] perf C4
++		// (`fs_ao_sea`: a draw's class bits are its instance word below, the grid's its plane's.)
++		self.quad_sea = draws.iter().any(|d| d.sea() && d.kind == "sea fx quads");
+ 		self.geo_draw = None;
+ 		if !planes.is_empty() {
+ 			let top = self.heave.shore.at(f.game, planes.iter().map(|p| p[0]).fold(f32::MIN, f32::max)); // tide-free (`shore_ref.rs`)
+@@ -202,8 +204,8 @@ impl WaterFx {
+ 		let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+ 			label: Some("water positions"),
+ 			color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.wpos, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+-			// (Kept for the geometric sea's grid, `sea_waves`.)
+-			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.wdepth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if planes.is_empty() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } }), stencil_ops: None }),
++			// (Kept for the geometric sea's grid, `sea_waves`, or for the bed's dry tiles, `bed_dry.rs`.)
++			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.wdepth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if planes.is_empty() && !self.dry_bed() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } }), stencil_ops: None }),
+ 			timestamp_writes: crate::viewer::passtime::rw("water positions"),
+ 			occlusion_query_set: None,
+ 			multiview_mask: None,
+@@ -221,6 +223,18 @@ impl WaterFx {
+ 			let k = d.flow + if d.sea() { FLOWS as u32 * if d.kind == "sea fx quads" { 2 } else { 1 } } else if d.lake() { 256 } else { 0 };
+ 			pass.draw_indexed(d.first..d.first + d.n, 0, k..k + 1);
+ 		}
++		drop(pass);
++		if self.dry_bed() { self.bed_dry.dispatch(enc, &t.bed_dry); }
++	}
++
++	/// [PS5 W2] The bed of this frame is drawn only where water is seen (`bed_dry.rs`).
++	fn dry_bed(&self) -> bool {
++		self.scis.flat && !self.scis.no_bed && super::bed_dry::enabled()
++	}
++
++	/// [PS5 W2] The bed pass's first draw (`draw_copy`; sets its own group 0).
++	pub(in crate::viewer) fn lay_dry(&self, pass: &mut wgpu::RenderPass<'_>) {
++		if let Some(t) = self.t.as_ref().filter(|_| self.dry_bed()) { self.bed_dry.lay(pass, &t.bed_dry); }
+ 	}
+ 
+ 	/// The targets (MSAA colour, resolve layer `k`, MSAA depth) of mirror pass `k` for `Gpu::draw_mirror`; after `positions`.
+@@ -289,8 +303,9 @@ impl WaterFx {
+ 		let Some(t) = &self.t else { return };
+ 		// [PC] perf (nwater): the 4 x 4 bed-depth minima `fs_water`'s shore fade asks (`bed_min.rs`); `lod_flags` set the same condition.
+ 		if self.geo_draw.is_some() && super::bed_min::enabled() { self.bed_min.dispatch(enc, &t.bed_min); }
+-		// [PC] No screen-space occlusion on the far open sea (`fs_ao_sea`).
+-		if let Some(ao) = ao {
++		// [PC] No screen-space occlusion on the far open sea (`fs_ao_sea`). [PS5 W2] It changes only pixels of the effect-quad sea
++		// (bit 128 of the position target's class): without such a draw this frame the pass discards every pixel, so it is not made.
++		if let Some(ao) = ao.filter(|_| self.quad_sea) {
+ 			let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+ 				label: Some("water sea occlusion"),
+ 				color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: ao, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+@@ -318,7 +333,7 @@ impl WaterFx {
+ 		// (`scissor.rs`); the falls below get the whole target back.
+ 		let cut = self.shade_scissor(scene);
+ 		if let Some([x, y, w, h]) = cut { pass.set_scissor_rect(x, y, w, h); }
+-		pass.draw(0..3, 0..1);
++		if !self.scis.no_water { pass.draw(0..3, 0..1); }
+ 		if let Some((vb, ib, n)) = &self.fall {
+ 			if cut.is_some() { let s = scene.texture().size(); pass.set_scissor_rect(0, 0, s.width, s.height); }
+ 			pass.set_pipeline(&self.p_fall);
+diff --git a/rac-rs/src/engine/viewer/waterfx/scissor.rs b/rac-rs/src/engine/viewer/waterfx/scissor.rs
+index 8ae4ad8..1d4b7f0 100644
+--- a/rac-rs/src/engine/viewer/waterfx/scissor.rs
++++ b/rac-rs/src/engine/viewer/waterfx/scissor.rs
+@@ -1,20 +1,21 @@
+ //! [PC] perf (build 118 C4): the screen rectangles the water's half-size targets ("water mirror", "water bed") and the
+ //! "water shade" pass can be cut to (scissor), computed once a frame in `positions` from the water draws' boxes. Exact: every
+ //! texel / pixel outside a rectangle is never read by `fs_water` (audit in `b118\handoff_C4.md`), so the picture is the same.
+-//! Conservative everywhere: any unknown (a draw without a box, a box corner behind the camera, a geometric-sea frame, an empty
+-//! or non-finite rectangle) gives `None` = the full target, as before. `RAC_C4=0`: no scissor anywhere (today's GPU work).
++//! Conservative everywhere: any unknown (a draw without a box, the camera inside a box, a geometric-sea frame, a non-finite
++//! rectangle) gives `None` = the full target, as before. `RAC_C4=0`: no scissor anywhere (today's GPU work).
+ //!
+ //! Why the rectangles hold (non-geometric frames only; [C] from the shaders, b118 handoff_C4 Stage 2):
+ //! - fs_water draws only water pixels (it discards the others), and the water pixels of a non-geometric frame are exactly the
+-//!   pixels the "water positions" pass wrote from the draws' meshes; a mesh lies inside its box, and a box whose corners all
+-//!   lie in front of the camera projects inside the bounding rectangle of its projected corners (w is affine, so > 0 on the
+-//!   whole box; a perspective image of a convex set is the convex hull of the corners' images).
++//!   pixels the "water positions" pass wrote from the draws' meshes; a mesh lies inside its box, and a box cut to
++//!   the view (`visible_corners`) projects inside the bounding rectangle of its projected corners (w is affine, so > 0 on
++//!   all of it; a perspective image of a convex set is the convex hull of the corners' images).
+ //! - The bed is read at the pixel itself, at a refracted pixel that is again a water pixel, or between the two (all inside the
+ //!   water rectangle: it is convex), with 2 x 2 bilinear taps: + 1 texel.
+ //! - The mirror is read at uv0 + mirror_push (<= MIRROR_RIM 10 px) + bend + 4 taps (<= 15 px), bilinear (+ 1 texel); bend =
+ //!   project(p + off) - project(p) with off horizontal, |off| <= `bend_bound`: so uv0 + bend lies in the projection of the
+ //!   box grown by that bound in x and y (+ the sub-pixel gap between uv0 and project(p)).
+ 
++use super::super::mirror::MAX_MIRRORS;
+ use super::{WaterDraw, WaterFx, WaterU};
+ 
+ /// `RAC_C4=0`: no scissor (today's path); default on. Read once.
+@@ -28,8 +29,15 @@ pub(super) fn enabled() -> bool {
+ pub(super) struct Rects {
+ 	/// The water pixels (+ `WATER_PX`): the bed and the shade pass.
+ 	pub(super) water: Option<[f32; 4]>,
+-	/// What the mirror taps can reach (+ `MIRROR_PX`), for every mirror layer.
+-	pub(super) mirror: Option<[f32; 4]>,
++	/// What the mirror taps can reach (+ `MIRROR_PX`), per mirror layer.
++	pub(super) mirror: [Option<[f32; 4]>; MAX_MIRRORS],
++	/// [PS5 W2] The mirror layers no water pixel can read this frame (`mirror_layer`: no water in view within 0.4 of its plane): the
++	/// pass is not drawn. The bed nobody reads (no water in view, or only liquids whose look ignores it), and no water in view at all.
++	pub(super) no_mirror: [bool; MAX_MIRRORS],
++	pub(super) no_bed: bool,
++	pub(super) no_water: bool,
++	/// The frame has no geometric sea, so the bed is read at the water's own pixels only (`bed_dry.rs`).
++	pub(super) flat: bool,
+ }
+ 
+ /// Full-res pixels round the projected water: the cell rounding of the position target and float slack.
+@@ -70,51 +78,167 @@ pub(super) fn bend_bound(u: &WaterU, sea: bool, lake: bool) -> f32 {
+ 	l * 1.01 * BEND_SLACK + 0.01
+ }
+ 
+-/// The screen uv rectangle of box `b` (min x, y, z, max x, y, z) grown by `g` in x and y under `vp` (column-major, as the
+-/// shader's `project`); `None` when a corner is at or behind the camera plane or the result is not finite.
+-pub(super) fn project_box(vp: &[[f32; 4]; 4], b: [f32; 6], g: f32) -> Option<[f32; 4]> {
+-	let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+-	for i in 0..8 {
+-		let p = [if i & 1 == 0 { b[0] - g } else { b[3] + g }, if i & 2 == 0 { b[1] - g } else { b[4] + g }, if i & 4 == 0 { b[2] } else { b[5] }];
+-		let c = |row: usize| vp[0][row] * p[0] + vp[1][row] * p[1] + vp[2][row] * p[2] + vp[3][row];
+-		let w = c(3);
+-		if !(w > 1e-4) {
+-			return None;
++/// How far a water pixel's height may lie from a mirror's plane to read its layer (`mirror_layer` 0.4), with slack.
++const LAYER_Z: f32 = 0.45;
++
++/// The corners (world) of the part of box `b` (min x, y, z, max x, y, z) the camera `vp` (column-major, as the shader's `project`) can
++/// show: the box's faces cut by the near plane (w >= `near`) and the four sides of the view. Every visible point of the box lies in the
++/// convex hull of these corners; an empty list = nothing of it is in view. `None` = cannot tell (the camera stands in the box, so the
++/// view's own near corners could be corners too, or a value is not finite).
++///
++/// [PS5 W2] Before, a box with one corner behind the camera (every ocean and most rivers under the player) gave no rectangle at all.
++pub(super) fn visible_corners(vp: &[[f32; 4]; 4], b: [f32; 6], eye: [f32; 3], near: f32) -> Option<Vec<[f64; 3]>> {
++	if !b.iter().chain(&eye).chain(vp.iter().flatten()).all(|v| v.is_finite()) || !(near > 0.0) {
++		return None;
++	}
++	// (The near corners lie within a few `near` of the eye: 8 covers a view of over 160 degrees.)
++	if (0..3).all(|k| eye[k] >= b[k] - 8.0 * near && eye[k] <= b[k + 3] + 8.0 * near) {
++		return None;
++	}
++	const SLACK: f64 = 0.01;
++	let (lo, hi): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| b[k] as f64 - SLACK), std::array::from_fn(|k| b[k + 3] as f64 + SLACK));
++	let row = |r: usize| -> [f64; 4] { std::array::from_fn(|c| vp[c][r] as f64) };
++	let (x, y, w) = (row(0), row(1), row(3));
++	// (The sides a hair outside the screen, so rounding never cuts a visible point.)
++	let side = |v: [f64; 4], s: f64| -> [f64; 4] { std::array::from_fn(|k| w[k] * 1.002 + s * v[k]) };
++	let mut front = w;
++	front[3] -= near as f64 * 0.5;
++	let planes = [front, side(x, 1.0), side(x, -1.0), side(y, 1.0), side(y, -1.0)];
++	let dist = |pl: &[f64; 4], p: &[f64; 3]| pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3];
++	let mut out = Vec::new();
++	for axis in 0..3 {
++		let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
++		for end in [lo[axis], hi[axis]] {
++			let mut poly: Vec<[f64; 3]> = [(lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v])].iter().map(|&(a, c)| { let mut p = [0.0; 3]; (p[axis], p[u], p[v]) = (end, a, c); p }).collect();
++			for pl in &planes {
++				let mut cut = Vec::with_capacity(poly.len() + 1);
++				for i in 0..poly.len() {
++					let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
++					let (dp, dq) = (dist(pl, &p), dist(pl, &q));
++					if dp >= 0.0 {
++						cut.push(p);
++					}
++					if (dp >= 0.0) != (dq >= 0.0) {
++						let t = dp / (dp - dq);
++						cut.push(std::array::from_fn(|k| p[k] + (q[k] - p[k]) * t));
++					}
++				}
++				poly = cut;
++			}
++			out.extend(poly);
+ 		}
+-		let (x, y) = (c(0) / w * 0.5 + 0.5, -c(1) / w * 0.5 + 0.5);
+-		if !(x.is_finite() && y.is_finite()) {
+-			return None;
++	}
++	Some(out)
++}
++
++/// The screen uv rectangle of the hull of `pts` (world) moved by up to `g` in x and y under `vp`; `None` when a moved corner is at or
++/// behind the camera plane or the result is not finite.
++pub(super) fn project_points(vp: &[[f32; 4]; 4], pts: &[[f64; 3]], g: f32) -> Option<[f32; 4]> {
++	let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
++	let g = g as f64;
++	for p in pts {
++		for (gx, gy) in [(-g, -g), (g, -g), (-g, g), (g, g)] {
++			let c = |row: usize| vp[0][row] as f64 * (p[0] + gx) + vp[1][row] as f64 * (p[1] + gy) + vp[2][row] as f64 * p[2] + vp[3][row] as f64;
++			let w = c(3);
++			if !(w > 1e-3) {
++				return None;
++			}
++			let (x, y) = ((c(0) / w * 0.5 + 0.5) as f32, (-c(1) / w * 0.5 + 0.5) as f32);
++			if !(x.is_finite() && y.is_finite()) {
++				return None;
++			}
++			r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+ 		}
+-		r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+ 	}
+-	Some(r)
++	(r[0] <= r[2]).then_some(r)
+ }
+ 
+ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+ 	[a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+ }
+ 
+-/// The rectangles from the draws' (box, bend bound) on a `w` x `h` screen; any draw without a box, any failed projection or no
+-/// draw at all: both full.
+-pub(super) fn rects_of(vp: &[[f32; 4]; 4], boxes: impl Iterator<Item = (Option<[f32; 6]>, f32)>, (w, h): (f32, f32)) -> Rects {
+-	let (mut water, mut mirror): (Option<[f32; 4]>, Option<[f32; 4]>) = (None, None);
+-	for (b, l) in boxes {
+-		let Some(b) = b else { return Rects::default() };
+-		let (Some(rw), Some(rm)) = (project_box(vp, b, 0.0), project_box(vp, b, l.max(0.0))) else { return Rects::default() };
+-		water = Some(water.map_or(rw, |a| union(a, rw)));
+-		mirror = Some(mirror.map_or(rm, |a| union(a, rm)));
++/// One water draw as `rects_of` sees it: its box, its bend bound and whether its look reads the bed.
++pub(super) type Part = (Option<[f32; 6]>, f32, bool);
++
++/// A rectangle being gathered: nothing yet, a rectangle, or unknown (the full target).
++#[derive(Clone, Copy)]
++enum Area {
++	Empty,
++	Cut([f32; 4]),
++	Full,
++}
++
++impl Area {
++	fn add(&mut self, r: Option<[f32; 4]>) {
++		*self = match (*self, r) {
++			(Area::Full, _) | (_, None) => Area::Full,
++			(Area::Empty, Some(r)) => Area::Cut(r),
++			(Area::Cut(a), Some(r)) => Area::Cut(union(a, r)),
++		};
++	}
++
++	fn rect(self) -> Option<[f32; 4]> {
++		if let Area::Cut(r) = self { Some(r) } else { None }
++	}
++}
++
++/// The rectangles from the draws' parts on a `w` x `h` screen seen from `eye` (near plane `near`), for the mirrors at `heights`; a draw
++/// without a box or whose part in view cannot be told: full. No draw at all: everything full, as before.
++pub(super) fn rects_of(vp: &[[f32; 4]; 4], (eye, near): ([f32; 3], f32), heights: &[f32], parts: impl Iterator<Item = Part>, (w, h): (f32, f32)) -> Rects {
++	let (mut water, mut mirror) = (Area::Empty, [Area::Empty; MAX_MIRRORS]);
++	let (mut any, mut bed) = (false, false);
++	for (b, l, reads_bed) in parts {
++		any = true;
++		let seen = b.and_then(|b| visible_corners(vp, b, eye, near));
++		if let Some(p) = &seen {
++			if p.is_empty() {
++				continue; // (wholly out of view: it has no pixel)
++			}
++		}
++		bed |= reads_bed;
++		water.add(seen.and_then(|p| project_points(vp, &p, 0.0)));
++		for (area, &hk) in mirror.iter_mut().zip(heights) {
++			let Some(mut b) = b else {
++				area.add(None);
++				continue;
++			};
++			(b[2], b[5]) = (b[2].max(hk - LAYER_Z), b[5].min(hk + LAYER_Z));
++			if b[2] > b[5] {
++				continue; // (no point of it near this plane: `mirror_layer` never picks the layer)
++			}
++			match visible_corners(vp, b, eye, near) {
++				Some(p) if p.is_empty() => {}
++				p => area.add(p.and_then(|p| project_points(vp, &p, l.max(0.0)))),
++			}
++		}
++	}
++	if !any {
++		return Rects::default();
+ 	}
+ 	let grow = |r: Option<[f32; 4]>, px: f32| r.map(|r| [r[0] - px / w, r[1] - px / h, r[2] + px / w, r[3] + px / h]);
+-	Rects { water: grow(water, WATER_PX), mirror: grow(mirror, MIRROR_PX) }
++	Rects {
++		water: grow(water.rect(), WATER_PX),
++		mirror: mirror.map(|m| grow(m.rect(), MIRROR_PX)),
++		no_mirror: mirror.map(|m| matches!(m, Area::Empty)),
++		no_bed: !bed,
++		no_water: matches!(water, Area::Empty),
++		flat: true,
++	}
++}
++
++/// Whether the look of flow slot `slot` reads the bed: the clear shallows weigh it with flows z (0 = none), lava, mud and sludge
++/// (w -2, -4, -5) by its depth.
++fn reads_bed(u: &WaterU, slot: u32) -> bool {
++	u.flows.get(slot as usize).is_none_or(|f| f[2] != 0.0 || f[3] < -1.5)
+ }
+ 
+ /// This frame's rectangles (`positions`, after the uniforms): full unless the switch is on and the frame has no geometric
+ /// sea (`geo`: the shore map reads all the bed, the grid moves pixels off their draws).
+-pub(super) fn rects_for(vp: &[[f32; 4]; 4], draws: &[WaterDraw], u: &WaterU, size: (f32, f32), geo: bool) -> Rects {
+-	if geo || !enabled() || draws.is_empty() {
++pub(super) fn rects_for(vp: &[[f32; 4]; 4], draws: &[WaterDraw], u: &WaterU, size: (f32, f32), geo: bool, mirrors: &[f32]) -> Rects {
++	if geo || !enabled() {
+ 		return Rects::default();
+ 	}
+-	rects_of(vp, draws.iter().map(|d| (d.bounds, bend_bound(u, d.sea(), d.lake()))), size)
++	rects_of(vp, ([u.eye[0], u.eye[1], u.eye[2]], u.proj[2]), mirrors, draws.iter().map(|d| (d.bounds, bend_bound(u, d.sea(), d.lake()), reads_bed(u, d.flow))), size)
+ }
+ 
+ /// Rectangle `r` (screen uv) as a scissor (x, y, w, h) on a `tw` x `th` target: rounded outward, + `pad` texels each side,
+@@ -141,9 +265,17 @@ impl WaterFx {
+ 		texels(self.scis.water, dims(v), 1)
+ 	}
+ 
+-	/// The scissor of the "water mirror" passes on target view `v` (`None` = full).
+-	pub(in crate::viewer) fn mirror_scissor(&self, v: &wgpu::TextureView) -> Option<[u32; 4]> {
+-		texels(self.scis.mirror, dims(v), 1)
++	/// The scissor of "water mirror" pass `k` on target view `v` (`None` = full).
++	pub(in crate::viewer) fn mirror_scissor(&self, k: usize, v: &wgpu::TextureView) -> Option<[u32; 4]> {
++		texels(self.scis.mirror.get(k).copied().flatten(), dims(v), 1)
++	}
++
++	/// [PS5 W2] No water pixel of this frame reads mirror layer `k` / the bed.
++	pub(in crate::viewer) fn mirror_unread(&self, k: usize) -> bool {
++		self.scis.no_mirror.get(k).copied().unwrap_or(false)
++	}
++	pub(in crate::viewer) fn bed_unread(&self) -> bool {
++		self.scis.no_bed
+ 	}
+ 
+ 	/// The scissor of the "water shade" pass on the post scene `v` (`None` = full).
+diff --git a/rac-rs/src/engine/viewer/waterfx/scissor_tests.rs b/rac-rs/src/engine/viewer/waterfx/scissor_tests.rs
+index f6c017e..1af810d 100644
+--- a/rac-rs/src/engine/viewer/waterfx/scissor_tests.rs
++++ b/rac-rs/src/engine/viewer/waterfx/scissor_tests.rs
+@@ -11,41 +11,87 @@ fn ripple_sum_matches_the_derivation() {
+ 	assert!((ripple_sum() - 0.729).abs() < 0.002, "{}", ripple_sum());
+ }
+ 
++/// The eye of `vp` and a near plane.
++const EYE: ([f32; 3], f32) = ([0.0, 0.0, 0.0], 0.05);
++
++fn plain(b: [f32; 6], g: f32) -> Option<[f32; 4]> {
++	project_points(&vp(), &visible_corners(&vp(), b, EYE.0, EYE.1)?, g)
++}
++
+ #[test]
+ fn box_in_front_projects_round_its_corners() {
+-	let r = project_box(&vp(), [-1.0, 2.0, -1.0, 1.0, 4.0, 1.0], 0.0).unwrap();
+-	// x / y at y = 2: +-0.5 -> uv 0.25 .. 0.75
+-	assert!((r[0] - 0.25).abs() < 1e-6 && (r[2] - 0.75).abs() < 1e-6, "{r:?}");
+-	assert!((r[1] - 0.25).abs() < 1e-6 && (r[3] - 0.75).abs() < 1e-6, "{r:?}");
+-	let g = project_box(&vp(), [-1.0, 2.0, -1.0, 1.0, 4.0, 1.0], 1.0).unwrap();
+-	// The bend grows the box in world x / y (the water plane); in this view world y is depth, so the screen rect only widens
+-	// (and may grow in v too): it must contain the plain rect and be wider in u.
++	let r = plain([-1.0, 2.0, -1.0, 1.0, 4.0, 1.0], 0.0).unwrap();
++	// x / y at y = 2: +-0.5 -> uv 0.25 .. 0.75 (and the box's slack)
++	assert!((r[0] - 0.25).abs() < 5e-3 && (r[2] - 0.75).abs() < 5e-3, "{r:?}");
++	assert!((r[1] - 0.25).abs() < 5e-3 && (r[3] - 0.75).abs() < 5e-3, "{r:?}");
++	let g = plain([-1.0, 2.0, -1.0, 1.0, 4.0, 1.0], 1.0).unwrap();
+ 	assert!(g[0] < r[0] && g[2] > r[2] && g[1] <= r[1] && g[3] >= r[3], "grown box must contain the plain one: {g:?}");
+ }
+ 
++/// Every point of a box the view shows (and its bend) lies in the rectangle, whatever part of the box lies behind the camera.
++#[test]
++fn every_visible_point_is_inside() {
++	let mut seed = 7u32;
++	let mut rnd = |a: f32, b: f32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); a + (b - a) * ((seed >> 8) as f32 / 16777216.0) };
++	let (mut cut, mut seen) = (0, 0);
++	for _ in 0..3000 {
++		let (x, y, z) = (rnd(-60.0, 60.0), rnd(-60.0, 60.0), rnd(-9.0, 9.0));
++		let b = [x, y, z, x + rnd(0.0, 90.0), y + rnd(0.0, 90.0), z + rnd(0.0, 2.0)];
++		let g = rnd(0.0, 1.5);
++		let c = visible_corners(&vp(), b, EYE.0, EYE.1);
++		let (r, m) = (c.as_ref().and_then(|c| project_points(&vp(), c, 0.0)), c.as_ref().and_then(|c| project_points(&vp(), c, g)));
++		for _ in 0..200 {
++			let p = [rnd(b[0], b[3]), rnd(b[1], b[4]), rnd(b[2], b[5])];
++			let at = |p: [f32; 3]| (p[0] / p[1] * 0.5 + 0.5, -p[2] / p[1] * 0.5 + 0.5);
++			let uv = at(p);
++			if p[1] < EYE.1 || !(0.0..=1.0).contains(&uv.0) || !(0.0..=1.0).contains(&uv.1) {
++				continue;
++			}
++			seen += 1;
++			assert!(c.as_ref().is_none_or(|c| !c.is_empty()), "{b:?} said out of view, shows {p:?}");
++			let inside = |r: [f32; 4], u: (f32, f32)| u.0 >= r[0] - 1e-5 && u.0 <= r[2] + 1e-5 && u.1 >= r[1] - 1e-5 && u.1 <= r[3] + 1e-5;
++			if let Some(r) = r { cut += 1; assert!(inside(r, uv), "{b:?} {p:?} {uv:?} {r:?}"); }
++			if let Some(m) = m { let q = [p[0] + rnd(-g, g), p[1] + rnd(-g, g), p[2]]; assert!(inside(m, at(q)), "{b:?} {q:?} {m:?}"); }
++		}
++	}
++	assert!(seen > 10000 && cut > seen / 2, "{seen} {cut}");
++}
++
++/// A sea all round and under the camera: cut at the horizon, not the full target as before.
++#[test]
++fn a_sea_under_the_camera_ends_at_the_horizon() {
++	let r = plain([-500.0, -500.0, -3.0, 500.0, 500.0, -3.0], 0.0).unwrap();
++	assert!(r[1] > 0.499 && r[1] < 0.51 && r[0] <= 0.0 && r[2] >= 1.0 && r[3] >= 1.0, "{r:?}");
++	assert_eq!(visible_corners(&vp(), [-1.0, -1.0, -1.0, 1.0, 4.0, 1.0], EYE.0, EYE.1), None, "the camera in the box");
++}
++
+ #[test]
+-fn corner_behind_the_camera_is_full() {
+-	assert_eq!(project_box(&vp(), [-1.0, -1.0, -1.0, 1.0, 4.0, 1.0], 0.0), None);
+-	assert_eq!(project_box(&vp(), [-1.0, 0.0, -1.0, 1.0, 4.0, 1.0], 0.0), None);
+-	let r = rects_of(&vp(), [(Some([-1.0, -1.0, -1.0, 1.0, 4.0, 1.0]), 0.0)].into_iter(), (100.0, 100.0));
+-	assert_eq!(r, Rects::default());
++fn mirrors_and_bed_nobody_reads() {
++	let pool = Some([-1.0, 4.0, -2.0, 1.0, 8.0, -2.0]);
++	let r = rects_of(&vp(), EYE, &[-2.1, 3.0], [(pool, 0.1, false)].into_iter(), (100.0, 100.0));
++	assert!(r.mirror[0].is_some() && r.no_mirror == [false, true, true] && r.no_bed && !r.no_water);
++	let r = rects_of(&vp(), EYE, &[-2.1], [(Some([-1.0, -9.0, -2.0, 1.0, -4.0, -2.0]), 0.1, true)].into_iter(), (100.0, 100.0));
++	assert!(r.no_mirror[0] && r.no_bed && r.no_water, "behind the camera: {r:?}");
++	let r = rects_of(&vp(), EYE, &[-2.1], [(None, 0.1, true)].into_iter(), (100.0, 100.0));
++	assert!(!r.no_mirror[0] && r.mirror[0].is_none() && !r.no_bed && !r.no_water, "no box: all full: {r:?}");
+ }
+ 
+ #[test]
+ fn a_draw_without_a_box_or_no_draw_is_full() {
+-	let r = rects_of(&vp(), [(Some([-1.0, 2.0, -1.0, 1.0, 4.0, 1.0]), 0.0), (None, 0.0)].into_iter(), (100.0, 100.0));
+-	assert_eq!(r, Rects::default());
+-	assert_eq!(rects_of(&vp(), std::iter::empty::<(Option<[f32; 6]>, f32)>(), (100.0, 100.0)), Rects::default());
++	let r = rects_of(&vp(), EYE, &[], [(Some([-1.0, 2.0, -1.0, 1.0, 4.0, 1.0]), 0.0, true), (None, 0.0, true)].into_iter(), (100.0, 100.0));
++	assert!(r.water.is_none() && !r.no_water && !r.no_bed, "{r:?}");
++	assert_eq!(rects_of(&vp(), EYE, &[], std::iter::empty::<Part>(), (100.0, 100.0)), Rects::default());
+ }
+ 
+ #[test]
+ fn union_of_two_boxes_with_margins() {
+-	let r = rects_of(&vp(), [(Some([-1.0, 2.0, -1.0, -0.5, 4.0, -0.5]), 0.0), (Some([0.5, 2.0, 0.5, 1.0, 4.0, 1.0]), 0.0)].into_iter(), (100.0, 200.0));
++	let r = rects_of(&vp(), EYE, &[-0.7], [(Some([-1.0, 2.0, -1.0, -0.5, 4.0, -0.5]), 0.0, true), (Some([0.5, 2.0, 0.5, 1.0, 4.0, 1.0]), 0.0, true)].into_iter(), (100.0, 200.0));
+ 	let w = r.water.unwrap();
+-	assert!((w[0] - (0.25 - WATER_PX / 100.0)).abs() < 1e-6 && (w[2] - (0.75 + WATER_PX / 100.0)).abs() < 1e-6, "{w:?}");
+-	assert!((w[1] - (0.25 - WATER_PX / 200.0)).abs() < 1e-6 && (w[3] - (0.75 + WATER_PX / 200.0)).abs() < 1e-6, "{w:?}");
+-	let m = r.mirror.unwrap();
+-	assert!(m[0] <= w[0] - (MIRROR_PX - WATER_PX) / 100.0 + 1e-6 && m[2] >= w[2] + (MIRROR_PX - WATER_PX) / 100.0 - 1e-6, "{m:?}");
++	assert!((w[0] - (0.25 - WATER_PX / 100.0)).abs() < 6e-3 && (w[2] - (0.75 + WATER_PX / 100.0)).abs() < 6e-3, "{w:?}");
++	assert!((w[1] - (0.25 - WATER_PX / 200.0)).abs() < 6e-3 && (w[3] - (0.75 + WATER_PX / 200.0)).abs() < 6e-3, "{w:?}");
++	// (The mirror at the first box's height: that box alone, with the taps' margin.)
++	let m = r.mirror[0].unwrap();
++	assert!(m[0] <= w[0] - (MIRROR_PX - WATER_PX) / 100.0 + 1e-3 && m[2] < 0.75, "{m:?}");
+ }
+ 
+ #[test]
+diff --git a/rac-rs/src/engine/viewer/waterfx/setup.rs b/rac-rs/src/engine/viewer/waterfx/setup.rs
+index 91ced73..bf802bb 100644
+--- a/rac-rs/src/engine/viewer/waterfx/setup.rs
++++ b/rac-rs/src/engine/viewer/waterfx/setup.rs
+@@ -100,7 +100,7 @@ impl WaterFx {
+ 			multiview_mask: None,
+ 			cache: None,
+ 		});
+-		let dry = DryTiles::new(device, &shader, &layout); let bed_min = BedMin::new(device, &shader);
++		let dry = DryTiles::new(device, &shader, &layout); let bed_min = BedMin::new(device, &shader); let bed_dry = super::bed_dry::BedDry::new(device, format, depth_format, msaa());
+ 		let p_grid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+ 			label: Some("water sea grid"),
+ 			layout: Some(&dry.waves.grid_pl),
+@@ -172,7 +172,7 @@ impl WaterFx {
+ 			sheet_level: usize::MAX,
+ 			shore_game: usize::MAX,
+ 			p_mask,
+-			p_grid, dry, bed_min,
++			p_grid, dry, bed_min, bed_dry,
+ 			p_shore, p_shore_keep,
+ 			p_shore_h,
+ 			p_shore_v,
+@@ -180,7 +180,7 @@ impl WaterFx {
+ 			shore: device.create_buffer(&wgpu::BufferDescriptor { label: Some("water shore map"), size: (8 * SHORE_N * SHORE_N * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+ 			shore_u: device.create_buffer(&wgpu::BufferDescriptor { label: Some("water shore map"), size: std::mem::size_of::<ShoreU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+ 			grid_ib: None,
+-			geo_draw: None, scis: Default::default(),
++			geo_draw: None, scis: Default::default(), quad_sea: false,
+ 			shore_still: Vec::new(),
+ 			shore_movers: Vec::new(), sky: SkyMap::new(device, format, depth_format),
+ 		}
+@@ -243,7 +243,7 @@ impl WaterFx {
+ 			device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+ 		};
+ 		let wpos = make("water positions", WPOS_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+-		let wdepth = make("water depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
++		let wdepth = make("water depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+ 		let copy = make("water scene copy", self.format, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING);
+ 		let copy_v = copy.create_view(&Default::default());
+ 		let after = make("water scene after", self.format, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING);
+@@ -311,6 +311,7 @@ impl WaterFx {
+ 				wgpu::BindGroupEntry { binding: 2, resource: self.shore.as_entire_binding() },
+ 			],
+ 		});
+-		self.t = Some(Targets { key: (w, h, generation, self.sky.made()), wpos, wdepth, copy, after, g_pos, g_shade, mirror_ms, mirror_layers, mirror_depth, bed_ms, bed, bed_depth, seamask, g_grid, g_shore, dry, bed_min: bm });
++		let bed_dry = self.bed_dry.groups(device, &wdepth, (bed.texture().width(), bed.texture().height()));
++		self.t = Some(Targets { key: (w, h, generation, self.sky.made()), wpos, wdepth, copy, after, g_pos, g_shade, mirror_ms, mirror_layers, mirror_depth, bed_ms, bed, bed_depth, seamask, g_grid, g_shore, dry, bed_min: bm, bed_dry });
+ 	}
+ }
+diff --git a/rac-rs/src/engine/viewer/worldz.rs b/rac-rs/src/engine/viewer/worldz.rs
+index 89e1c7b..275e600 100644
+--- a/rac-rs/src/engine/viewer/worldz.rs
++++ b/rac-rs/src/engine/viewer/worldz.rs
+@@ -33,7 +33,8 @@
+ //! biased tie Z rejects only world / tfrag fragments farther than the tie's opaque texel, whose colour that texel replaces (alpha 0x80)
+ //! and whose Z it overwrites with its own exact Z; a nearer one passes and writes its Z as today. The tie batch owes the restore.
+ 
+-use std::sync::{Mutex, OnceLock};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
+ 
+ #[path = "worldz_auto.rs"]
+ mod auto;
+@@ -124,21 +125,41 @@ impl Maker {
+ 
+ /// The pre-pass: its maker and pipelines, built on the first frame that takes it inside the build guard (None = refused).
+ pub(crate) struct WorldZ {
++	inner: Arc<Inner>,
++}
++
++struct Inner {
+ 	maker: Maker,
+ 	set: OnceLock<Option<Pipes>>,
++	/// [PS5] The background build was queued.
++	queued: AtomicBool,
++}
++
++impl Inner {
++	fn build(&self) -> &Option<Pipes> {
++		let d = &self.maker.device;
++		self.set.get_or_init(|| super::pipe_guard::guard(d, super::pipe_guard::Effect::WorldZ, || self.maker.build()))
++	}
+ }
+ 
+ impl WorldZ {
+ 	pub(super) fn new(maker: Maker) -> WorldZ {
+-		WorldZ { maker, set: OnceLock::new() }
++		WorldZ { inner: Arc::new(Inner { maker, set: OnceLock::new(), queued: AtomicBool::new(false) }) }
+ 	}
+ 
+ 	fn pipes(&self) -> Option<&Pipes> {
+ 		if super::pipe_guard::off(super::pipe_guard::Effect::WorldZ) {
+ 			return None;
+ 		}
+-		let d = &self.maker.device;
+-		self.set.get_or_init(|| super::pipe_guard::guard(d, super::pipe_guard::Effect::WorldZ, || self.maker.build())).as_ref()
++		// [PS5] As `TieZ::pipes`: built by the background pool.
++		if super::tiez::PS5 && self.inner.set.get().is_none() {
++			if !self.inner.queued.swap(true, Ordering::Relaxed) {
++				let inner = self.inner.clone();
++				super::pipewarm::submit(Box::new(move || { inner.build(); }));
++			}
++			return None;
++		}
++		self.inner.build().as_ref()
+ 	}
+ }
+ 
+@@ -153,7 +174,7 @@ const AUTO: u8 = 3;
+ /// `world_z` (true = AUTO: the whole pre-pass or none by measured GPU time).
+ fn on() -> u8 {
+ 	static M: OnceLock<u8> = OnceLock::new();
+-	*M.get_or_init(|| parse(std::env::var("RAC_WORLDZ").ok().as_deref(), crate::pack::get().world_z))
++	*M.get_or_init(|| parse(std::env::var("RAC_WORLDZ").ok().as_deref(), crate::pack::get().world_z || super::tiez::PS5)) // [PS5] AUTO in both games
+ }
+ 
+ fn parse(v: Option<&str>, dflt: bool) -> u8 {
 diff --git a/rac-rs/src/engine/wine.rs b/rac-rs/src/engine/wine.rs
 index 964ff9b..eb233fe 100644
 --- a/rac-rs/src/engine/wine.rs
@@ -1655,7 +2928,7 @@ index 7b28e93..cf07785 100644
  				}
  			} else {
 diff --git a/rac-rs/src/rac1/host/handler/frame_render.rs b/rac-rs/src/rac1/host/handler/frame_render.rs
-index e9a5ef1..787dc18 100644
+index e9a5ef1..301482f 100644
 --- a/rac-rs/src/rac1/host/handler/frame_render.rs
 +++ b/rac-rs/src/rac1/host/handler/frame_render.rs
 @@ -23,8 +23,9 @@ impl App {
@@ -1679,6 +2952,36 @@ index e9a5ef1..787dc18 100644
  			let mut taken = false; // RAC_TEST_SUB (test_clock.rs): this frame was captured
  			if let Some(img) = ly_img.filter(|_| capture) {
  				let path = &self.shot.as_ref().unwrap().0;
+@@ -233,6 +234,8 @@ impl App {
+ 				s.1 = if wait { s.1.max(6) } else { s.1.saturating_sub(1) };
+ 			}
+ 			test_clock::sub_next(self.shot.is_some(), taken); crate::viewer::smooth_lead::note(self.last.elapsed().as_secs_f32() * 1000.0, f.dt * 1000.0, self.smooth.ticks); profile::frame_end(self.smooth.ticks); // [PC] note: #28 / #57 (viewer/smooth_lead.rs)
++			#[cfg(target_vendor = "sie")]
++			crate::viewer::fgen_still(self.retail.as_ref().is_some_and(|r| r.menu_up()));
+ 			if !test_clock::unpaced() { // [PC] TEST ONLY: RAC_TEST_UNPACED has no frame cap (viewer/test_clock.rs).
+ 				self.pace.wait(&g.window, g.config.present_mode == wgpu::PresentMode::Fifo, self.retail.as_ref().is_some_and(|r| r.lockstep()));
+ 			}
+diff --git a/rac-rs/src/rac1/host/handler/frame_ticks.rs b/rac-rs/src/rac1/host/handler/frame_ticks.rs
+index ab0fa29..5948508 100644
+--- a/rac-rs/src/rac1/host/handler/frame_ticks.rs
++++ b/rac-rs/src/rac1/host/handler/frame_ticks.rs
+@@ -31,8 +31,8 @@ impl App {
+ 				// [PC] Only the frame's first tick may wait for the game thread; a later one runs only when its field is already
+ 				// done, else it waits for the next frame (the time stays owed). Waiting for every owed field drew a picture every
+ 				// second field when the thread is slower than real time (laptop Kerwan, 22 ms a field: 23 fps; now one picture per
+-				// field). Shots keep the old catch-up so their fields stay the same.
+-				if frame_ticks > 0 && self.shot.is_none() && self.retail.as_mut().is_some_and(|r| !r.field_ready()) {
++				// field). [PS5] In a menu a field takes a millisecond or two: a later tick waits for it, else a menu drawn below 60 runs slow. Shots keep the old catch-up so their fields stay the same.
++				if frame_ticks > 0 && self.shot.is_none() && self.retail.as_mut().is_some_and(|r| !(cfg!(target_vendor = "sie") && r.paused() && r.ms < 6.0) && !r.field_ready()) {
+ 					break;
+ 				}
+ 				frame_ticks += 1;
+@@ -174,4 +174,4 @@ impl App {
+ 		}
+ 	}
+ }
+-
++
 diff --git a/rac-rs/src/rac1/retail.rs b/rac-rs/src/rac1/retail.rs
 index 8c8ba86..d126adb 100644
 --- a/rac-rs/src/rac1/retail.rs
@@ -1789,7 +3092,7 @@ index 205beec..94abf15 100644
  fn pump(r: &mut Retail, n: u32) {
  	for _ in 0..n {
 diff --git a/rac-rs/src/rac1/retail/present.rs b/rac-rs/src/rac1/retail/present.rs
-index 455e0d5..0f6a618 100644
+index 455e0d5..1336152 100644
 --- a/rac-rs/src/rac1/retail/present.rs
 +++ b/rac-rs/src/rac1/retail/present.rs
 @@ -156,7 +156,7 @@ impl Retail {
@@ -1801,6 +3104,18 @@ index 455e0d5..0f6a618 100644
  		self.resolve_ov();
  		self.snap.ov.take()
  	}
+@@ -166,6 +166,11 @@ impl Retail {
+ 		self.snap.frozen
+ 	}
+ 
++	/// The pause menu (mode 3) over a level that stands still; not the front end's menus, whose world moves.
++	pub fn menu_up(&self) -> bool {
++		self.snap.mode == 3 && !self.snap.front
++	}
++
+ 	/// A menu mode (3: pause, galactic map, the post-game page) presents its own picture this field: `NO_PRESENT` is clear, the
+ 	/// GS capture's overlay is the whole picture, so a movie's held last picture (viewer MOVIE_HOLD) must give way to it.
+ 	pub fn menu_presents(&self) -> bool {
 diff --git a/rac-rs/src/rac1/retail/snapshot.rs b/rac-rs/src/rac1/retail/snapshot.rs
 index a41d9c7..bda3157 100644
 --- a/rac-rs/src/rac1/retail/snapshot.rs

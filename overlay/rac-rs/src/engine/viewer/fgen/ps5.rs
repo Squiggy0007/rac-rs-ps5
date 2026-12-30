@@ -91,11 +91,11 @@ pub(super) struct PrepIn {
 }
 
 /// A frame whose inputs are recorded: its in-between picture can be made at its end.
-#[derive(Clone, Copy)]
 struct Ready {
 	id: u64,
 	reset: bool,
-	hudless: bool,
+	/// Its picture without the HUD (None: the whole picture counts as the scene).
+	hudless: Option<wgpu::Texture>,
 }
 
 /// Everything generation needs while it is on.
@@ -104,10 +104,13 @@ pub(super) struct Core {
 	fns: ffx::Fns,
 	ctx: abi::Context,
 	pub(super) size: (u32, u32),
+	/// The largest render size the context is made for.
+	render: (u32, u32),
 	format: wgpu::TextureFormat,
-	/// What the game draws into, the scene without the HUD, and the in-between picture.
+	/// What the game draws into, the scene without the HUD (when the upscaler's own picture is not that), and the in-between picture.
 	pub(super) back: [wgpu::Texture; SLOTS],
 	pub(super) hudless: wgpu::Texture,
+	to_hudless: wgpu::util::TextureBlitter,
 	pub(super) gen_tex: [wgpu::Texture; SLOTS],
 	/// `gen_tex` was written by a pass of wgpu's: it does not know of AMD's writes and blanks a picture it thinks unwritten.
 	written: [bool; SLOTS],
@@ -186,7 +189,7 @@ impl Pacer {
 			let mut t = (0u32, 0.0f32, 0.0f32, 0.0f32);
 			let ms = |a: Instant| a.elapsed().as_secs_f32() * 1000.0;
 			for j in todo {
-				let mut show = |tex: &wgpu::Texture| {
+				let mut show = |tex: &wgpu::Texture, second: i32| {
 					use wgpu::CurrentSurfaceTexture as C;
 					let t0 = Instant::now();
 					let f = match j.surf.get_current_texture() {
@@ -199,16 +202,18 @@ impl Pacer {
 					let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fgen show") });
 					blit.copy(&device, &mut enc, &tex.create_view(&Default::default()), &f.texture.create_view(&Default::default()));
 					j.queue.submit([enc.finish()]);
+					// SAFETY: hands over a number.
+					unsafe { ps5_flip_next(second) };
 					j.queue.present(f);
 					t.2 += ms(t0);
 					n.fetch_add(1, Ordering::Relaxed);
 				};
 				if let Some((b, times)) = &j.between {
 					for _ in 0..*times {
-						show(b);
+						show(b, 0);
 					}
 				}
-				show(&j.frame);
+				show(&j.frame, j.between.is_some() as i32);
 				o.done();
 				t.3 += ms(j.given);
 				t.0 += 1;
@@ -262,15 +267,19 @@ fn norm(v: [f32; 3]) -> [f32; 3] {
 }
 
 impl Core {
-	pub(super) fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) -> Result<Core, String> {
+	pub(super) fn new(device: &wgpu::Device, size: (u32, u32), render: (u32, u32), format: wgpu::TextureFormat) -> Result<Core, String> {
 		let (backend, dev) = ffx::device_handles(device).ok_or("no Vulkan device")?;
 		let (_, fns) = ffx::load(&ffx::exe_dir()?, backend)?;
 		let dim = abi::Dim { width: size.0, height: size.1 };
 		let mut be = ffx::BackendDesc::of(backend, &dev);
-		let mut create = fga::CreateFg { header: abi::Header::of(fga::CREATE_FG), flags: 0, display_size: dim, max_render_size: dim, back_buffer_format: ffx::surface_format(format) };
-		create.header.next = be.header();
+		let mut create = fga::CreateFg { header: abi::Header::of(fga::CREATE_FG), flags: 0, display_size: dim, max_render_size: abi::Dim { width: render.0, height: render.1 }, back_buffer_format: ffx::surface_format(format) };
+		// The picture without the HUD is the upscaler's (its channels in another order than the window's): AMD's code keeps last
+		// frame's as a plain copy, so it has to know.
+		let mut hud = fga::HeaderU32 { header: abi::Header::of(fga::CREATE_FG_HUDLESS), value: ffx::surface_format(GEN_FORMAT) };
+		hud.header.next = be.header();
+		create.header.next = &mut hud.header;
 		let mut ctx: abi::Context = std::ptr::null_mut();
-		// SAFETY: the two descriptions live across the call.
+		// SAFETY: the three descriptions live across the call.
 		let rc = unsafe { (fns.create)(&mut ctx, &mut create.header, std::ptr::null()) };
 		if rc != abi::RETURN_OK || ctx.is_null() {
 			return Err(format!("ffxCreateContext (frame generation) return code {rc}"));
@@ -283,13 +292,15 @@ impl Core {
 			fns,
 			ctx,
 			size,
+			render,
 			format,
 			back: std::array::from_fn(|_| tex("fgen picture", format, drawn)),
-			hudless: tex("fgen hudless", format, drawn),
+			hudless: tex("fgen hudless", GEN_FORMAT, drawn),
+			to_hudless: wgpu::util::TextureBlitter::new(device, GEN_FORMAT),
 			gen_tex: std::array::from_fn(|_| tex("fgen in-between", GEN_FORMAT, U::STORAGE_BINDING | U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC)),
 			written: [false; SLOTS],
 			next_id: 1,
-			ready: [None; SLOTS],
+			ready: std::array::from_fn(|_| None),
 			history: false,
 			clock: None,
 			errors: 0,
@@ -304,7 +315,7 @@ impl Core {
 	}
 
 	/// Records a frame's inputs into a command buffer of their own. `depth` and `motion` are at the render size.
-	pub(super) fn prepare(&mut self, enc: &mut wgpu::CommandEncoder, depth: &wgpu::Texture, motion: &wgpu::Texture, hudless: bool, p: &PrepIn) -> Option<wgpu::CommandBuffer> {
+	pub(super) fn prepare(&mut self, enc: &mut wgpu::CommandEncoder, depth: &wgpu::Texture, motion: &wgpu::Texture, hudless: Option<wgpu::Texture>, p: &PrepIn) -> Option<wgpu::CommandBuffer> {
 		let uses = wgpu::TextureUses::RESOURCE;
 		moves(enc, &[(depth, uses), (motion, uses)]);
 		let now = Instant::now();
@@ -354,8 +365,13 @@ impl Core {
 			let att = wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } };
 			drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("fgen first write"), color_attachments: &[Some(att)], ..Default::default() }));
 		}
-		moves(&mut enc, &[(&self.back[n], sampled), (&self.hudless, sampled), (&self.gen_tex[n], written)]);
-		let (Some(back), Some(hudless), Some(out)) = (read(&self.back[n]), read(&self.hudless), resource(&self.gen_tex[n], abi::USAGE_UAV, abi::STATE_UNORDERED_ACCESS)) else { return false };
+		let scene = r.hudless.unwrap_or_else(|| {
+			// none: the whole picture, in the format AMD's code was told
+			self.to_hudless.copy(&self.device, &mut enc, &self.back[n].create_view(&Default::default()), &self.hudless.create_view(&Default::default()));
+			self.hudless.clone()
+		});
+		moves(&mut enc, &[(&self.back[n], sampled), (&scene, sampled), (&self.gen_tex[n], written)]);
+		let (Some(back), Some(hudless), Some(out)) = (read(&self.back[n]), read(&scene), resource(&self.gen_tex[n], abi::USAGE_UAV, abi::STATE_UNORDERED_ACCESS)) else { return false };
 		let rect = fga::Rect { left: 0, top: 0, width: self.size.0 as i32, height: self.size.1 as i32 };
 		let none = abi::Resource::none();
 		let c = fga::ConfigureFg {
@@ -367,7 +383,7 @@ impl Core {
 			fg_callback_user: std::ptr::null_mut(),
 			enabled: true,
 			allow_async_workloads: false,
-			hudless_color: if r.hudless { hudless } else { none },
+			hudless_color: hudless,
 			flags: NO_SWAPCHAIN,
 			only_present_generated: false,
 			generation_rect: rect,
@@ -432,7 +448,9 @@ impl Core {
 			self.every += (d - self.every) * if self.every == 0.0 { 1.0 } else { 0.1 };
 		}
 		// From three and a half refreshes a frame on, the in-between picture gets two of them.
-		let times = if self.every > 3.4 * crate::viewer::pace::refresh_ms() { 2 } else { 1 };
+		// (With VRR the display holds it as long as it takes: ps5/shell/driver.c spaces the two.)
+		// SAFETY: reads a number.
+		let times = if self.every > 3.4 * crate::viewer::pace::refresh_ms() && unsafe { ps5_display_vrr() } == 0 { 2 } else { 1 };
 		self.pacer.give(Job { surf: surf.clone(), queue: q.clone(), between: between.then(|| (self.gen_tex[n].clone(), times)), frame: self.back[n].clone(), given: now });
 		let since = *self.count.0.get_or_insert(now);
 		self.count.1 += 1;
@@ -491,6 +509,23 @@ pub(crate) struct State {
 	deep: bool,
 }
 
+unsafe extern "C" {
+	/// ps5/shell/driver.c: the next picture is a pair's first (0) or second (1); 2: no pairs any more.
+	fn ps5_flip_next(which: i32);
+	fn ps5_display_vrr() -> i32;
+}
+
+/// A menu over a world that stands still: frames are shown alone. There is nothing to put between two of them, and the menu's own
+/// picture needs the time (the pause menu ran in slow motion).
+static STILL: AtomicBool = AtomicBool::new(false);
+
+pub fn still(on: bool) {
+	STILL.store(on, Ordering::Relaxed);
+}
+
+/// A frame was drawn larger than the context was made for (the quality was raised): from then on it is made for the window's size.
+static WHOLE: AtomicBool = AtomicBool::new(false);
+
 /// Generation is on but this frame goes without it (a picture box).
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -512,16 +547,23 @@ impl State {
 	pub(super) fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::SurfaceConfiguration {
 		let mut config = config.clone();
 		let size = (config.width, config.height);
+		// AMD's pictures at the render size, not the window's: it clears them whole every frame.
+		let render = match crate::viewer::upscale::slot::active() {
+			Some(s) if !WHOLE.load(Ordering::Relaxed) => s.render_size(size, u32::MAX),
+			_ => size,
+		};
 		let made = self.core.as_ref().map(|c| {
 			let c = lock(c);
-			(c.size, c.format)
+			(c.size, c.render, c.format)
 		});
-		if made.is_some_and(|m| !self.want() || m != (size, config.format)) {
+		if made.is_some_and(|m| !self.want() || m != (size, render, config.format)) {
 			self.core = None;
+			// SAFETY: hands over a number.
+			unsafe { ps5_flip_next(2) };
 			eprintln!("fgen: off");
 		}
 		if self.want() && self.core.is_none() {
-			match Core::new(device, size, config.format) {
+			match Core::new(device, size, render, config.format) {
 				Ok(c) => {
 					eprintln!("fgen: FSR 3.1 frame generation on, {}x{}", size.0, size.1);
 					self.core = Some(Arc::new(Mutex::new(c)));
@@ -594,19 +636,24 @@ impl Gpu {
 		let making = lock(&core).making.clone();
 		making.wait(1);
 		let mut c = lock(&core);
-		if boxed || render.0 > c.size.0 || render.1 > c.size.1 {
+		if boxed || STILL.load(Ordering::Relaxed) || render.0 > c.size.0 || render.1 > c.size.1 {
 			return;
 		}
-		// The scene before the HUD, when it is already at the window's size.
-		let src = self.upscale.hud_targets().map(|t| t.0.clone()).unwrap_or_else(|| self.msaa.clone());
-		let t = src.texture();
-		let hudless = (t.width(), t.height()) == c.size && self.win_size() == c.size && t.format() == c.format;
-		if hudless {
-			let view = c.hudless.create_view(&Default::default());
-			let att = crate::viewer::scene_msaa::att(&src, Some(&view), wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store });
-			drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("fgen hudless"), color_attachments: &[Some(att)], ..Default::default() }));
-			crate::viewer::scene_msaa::flush(enc);
+		if render.0 > c.render.0 || render.1 > c.render.1 {
+			WHOLE.store(true, Ordering::Relaxed);
+			c.stale = true;
+			return;
 		}
+		// The scene before the HUD, when it is already at the window's size: the upscaler's picture itself (it stays until the next
+		// frame's upscale, which the queue runs after this frame's in-between picture), else a copy.
+		let fits = |t: &wgpu::Texture| (t.width(), t.height()) == c.size && t.sample_count() == 1 && self.win_size() == c.size;
+		let hudless = match self.upscale.plain().filter(|t| fits(t) && t.format() == GEN_FORMAT) {
+			Some(t) => Some(t.clone()),
+			None => Some(self.upscale.hud_targets().map_or(&self.msaa, |t| t.0)).filter(|v| fits(v.texture()) && v.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)).map(|v| {
+				c.to_hudless.copy(&self.device, enc, v, &c.hudless.create_view(&Default::default()));
+				c.hudless.clone()
+			}),
+		};
 		let (far, fov_y) = self.upscale.fg_cam();
 		let p = PrepIn { render, jitter, reset, far, fov_y, eye, fwd, up };
 		if let Some(raw) = c.prepare(enc, &depth, &motion, hudless, &p) {

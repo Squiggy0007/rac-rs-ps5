@@ -151,7 +151,7 @@ link_app() {
     "$LLDX" -T "$NATIVE/ps5-pie.ld" --eh-frame-hdr --allow-multiple-definition \
         --no-dynamic-linker -z nodynamic-undefined-weak \
         --wrap=ioctl --wrap=write --wrap=writev --wrap=clock_gettime --wrap=sysconf --wrap=cpuset_getaffinity --wrap=radv_ps5_sleep_us --wrap=pthread_set_name_np \
-        --wrap=pthread_attr_setstacksize --wrap=sceAgcDriverSubmitDcb --wrap=sceAgcSuspendPoint --wrap=sceVideoOutOpen --wrap=sceVideoOutConfigureOutput --wrap=fprintf --wrap=vfprintf "${radv_link_flags[@]}" \
+        --wrap=pthread_attr_setstacksize --wrap=sceAgcDriverSubmitDcb --wrap=sceAgcSuspendPoint --wrap=sceVideoOutWaitVblank --wrap=sceVideoOutSubmitFlip --wrap=sceVideoOutConfigureOutput --wrap=fprintf --wrap=vfprintf "${radv_link_flags[@]}" \
         --version-script "$NATIVE/app-symbols.map" --exclude-libs=ALL --error-limit=0 \
         -L "$BUILD/obj" -e _start -o "$BUILD/llvm-pie.elf" \
         "${RUNTIME_OBJS[@]}" "${OBJS[@]}" "$@" "${PRX_STUB_SOS[@]}" \
